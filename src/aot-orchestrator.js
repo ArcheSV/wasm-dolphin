@@ -19,17 +19,19 @@
 //
 // Progress (for the site's "Optimisation pour ta machine…" and the KPI probe)
 // is a list of events, schema AOT_PROGRESS_SCHEMA:
-//   { t, type: "install"|"start"|"progress"|"done"|"error", ... }
+//   { t, type: "install"|"start"|"progress"|"done"|"error"|"link", ... }
 //   install  { loaded, failed, deferred, ms }        modules installed before boot
 //   start    { fraction, done, total, unit, ms: 0, resumed }
 //   progress { fraction, done, total, unit: "regions", ms }
 //   done     { total, refused, compiled, deferred, ms }
 //   error    { message, fatal }                        fatal = false: play goes on
+//   link     { modules, units, cached, translate }     modules the game linked (REL)
 // t = performance.timeOrigin + performance.now() (ms since the epoch); ms =
 // time since the start of this run.
 import { AotOptimizer } from "./aot-optimizer.js";
 import { createAotRegionLoader } from "./aot-region-loader.js";
 import { regionHash } from "./aot-plan.js";
+import { relocateModulePlan } from "./aot-rel.js";
 import { REGION_HEAP_NAMES, regionModuleEntries, regionModuleLayout } from "./aot-region-module.js";
 
 export const AOT_FIRST_LAUNCH_PARAM = "aot";
@@ -140,6 +142,8 @@ export function createAotFirstLaunch({
     install({ key, bytes, entries, layout: regionModuleLayout(module), members: unit.members.map((f) => ({ ranges: f.ranges, hash: f.hash })) });
   };
   const loader = createAotRegionLoader({ openCache, retain: retainAndInstall, now });
+  // Starting a load stops the previous one, so a later load has to wait for it.
+  let loaderTask = Promise.resolve();
 
   return {
     supported,
@@ -198,17 +202,56 @@ export function createAotFirstLaunch({
         try {
           const keys = await optimizer.bootKeys();
           if (disposed || ifGeneration !== generation) return { loaded: 0, failed: [], deferred: 0, cancelled: true };
-          report = await loader.load({ ...identity, keys, maxModules: maxBootModules, maxBytes: maxBootBytes });
+          report = await (loaderTask = loader.load({ ...identity, keys, maxModules: maxBootModules, maxBytes: maxBootBytes }));
         } catch (error) {
           report = { loaded: 0, failed: [], deferred: 0, error: String(error?.message || error) };
         }
       } else {
-        report = await loader.loadRest();
+        report = await (loaderTask = loader.loadRest());
       }
       if (report.loaded || report.failed.length) {
         record("install", { loaded: report.loaded, failed: report.failed.length, deferred: report.deferred, ms: Math.round(now() - t0), after: "first-image" });
       }
       return report;
+    },
+
+    // Adds the regions of REL modules the game linked. Never throws; `pending` until a plan exists.
+    async linkModules(linked, read32) {
+      const none = { modules: 0, units: 0, cached: 0, translate: 0 };
+      if (!supported || disposed || !linked?.length) return none;
+      const ifGeneration = generation;
+      const live = () => !disposed && ifGeneration === generation;
+      try {
+        const plan = await optimizer.getPlan({ build: false });
+        if (!plan) return { ...none, pending: true };
+        const placed = [];
+        for (const module of linked) {
+          const relPlan = plan.rels.find((r) => r.functions && r.relId === module.id);
+          if (!relPlan) continue;
+          const located = relocateModulePlan(relPlan, module, read32);
+          if (located) placed.push(located);
+          else record("error", { message: `rel ${module.id}: the linked code is not the disc's`, fatal: false });
+        }
+        const units = await optimizer.addLinkedModules(placed);
+        if (!units.length || !live()) return { ...none, modules: placed.length };
+        const session = await optimizer.openSession();
+        const held = await session.has(units.map((u) => u.key));
+        const usable = units.filter((u) => !session.isBlacklisted?.(u.key));
+        const cached = usable.filter((u) => held.has(u.key)).map((u) => u.key);
+        const fresh = usable.filter((u) => !held.has(u.key));
+        await loaderTask.catch(() => {}); // the load's own caller reports its errors
+        if (cached.length && live()) await (loaderTask = loader.load({ ...identity, keys: cached, maxModules: maxBootModules, maxBytes: maxBootBytes }));
+        if (fresh.length && live() && !optimizer.enqueue(fresh)) {
+          await optimizer.running?.catch(() => {});
+          void this.start({ resume: true, ifGeneration });
+        }
+        const report = { modules: placed.length, units: units.length, cached: cached.length, translate: fresh.length };
+        record("link", report);
+        return report;
+      } catch (error) {
+        record("error", { message: `link: ${error?.message || error}`, fatal: false });
+        return { ...none, error: String(error?.message || error) };
+      }
     },
 
     async status() {
@@ -329,6 +372,29 @@ export function parseHelperSignature(text) {
   return { params: list(params), results: list(results) };
 }
 
+// Null when the core has no _DolphinWeb_RegionLinkLayout or reports an unknown layout version.
+const LINK_LAYOUT_VERSION = 1;
+export function coreLinkLayout(m) {
+  if (typeof m?._DolphinWeb_RegionLinkLayout !== "function") return null;
+  const p = m._malloc(32);
+  try {
+    m._DolphinWeb_RegionLinkLayout(p);
+    const [version, linksOffset, count, epochOffset, msrOffset, msrSet, flagsOffset, flagsClear] = new Uint32Array(m.HEAPU8.buffer, p, 8);
+    return version === LINK_LAYOUT_VERSION ? { linksOffset, count, epochOffset, msrOffset, msrSet, flagsOffset, flagsClear } : null;
+  } finally {
+    m._free(p);
+  }
+}
+
+// Region bytes loaded at boot; code past the limit runs in the block JIT. Wii discs need more.
+export const REGION_BOOT_BYTES = 192 << 20;
+export const REGION_BOOT_BYTES_ROOMY = 1024 << 20;
+// navigator.deviceMemory is capped at 8, so this means 8 GB or more.
+const ROOMY_DEVICE_GB = 8;
+export function regionBootBytes(deviceMemoryGb) {
+  return Number(deviceMemoryGb) >= ROOMY_DEVICE_GB ? REGION_BOOT_BYTES_ROOMY : REGION_BOOT_BYTES;
+}
+
 // Helpers, state layout and memory size of the core: the options of
 // assembleRegion. Null without the exports.
 export function coreAssembleOptions(m) {
@@ -355,8 +421,9 @@ export function coreAssembleOptions(m) {
   // its size is the maximum the region modules declare.
   // chain: region modules tail-call the next region when the core exports
   // the chaining helper (patch 0102); an older core cannot link them.
+  const chain = typeof m._DolphinWeb_RegionChainHelper === "function";
   return { helperNames: names, assemble: { helpers, pcOffset, memoryPages: m.HEAPU8.buffer.byteLength / 65536,
-    chain: typeof m._DolphinWeb_RegionChainHelper === "function" } };
+    chain, link: chain ? coreLinkLayout(m) : null } };
 }
 
 // [ramBase, l1Base] of the core's session (_DolphinWeb_AotRegionHeapBases).
@@ -441,7 +508,7 @@ export function createRegionInstaller({ queue = serialQueue(), prepare, submit, 
         if (!p) return;
         submitTail = submitTail.then(async () => {
           if (p.pending && !(await p.pending.catch(() => false))) return;
-          if (generation === current()) submit(p.prepared);
+          if (generation === current()) await submit(p.prepared);
         }).catch(() => {});
       });
     },
@@ -850,7 +917,11 @@ function translateOne(m, f, { mask, maxBlocks, names }) {
     if (kind === 1) return { offset, kind: "jump", targetPc: value };
     if (kind === 3) return { offset, kind: "heap", name: REGION_HEAP_NAMES[value & 1], form: value & 2 ? "offset" : "const" };
     if (kind === 5) return { offset, kind: "call", targetPc: value }; // a guest call as a wasm call (0142)
+    if (kind === 6) return { offset, kind: "callDispatch" }; // bctrl
     if (kind === 4) return { offset, kind: "hint", likely: value === 1 }; // an `if` and whether its true arm is likely (0131)
+    // 7 and 8: a callee inlined in this fragment, its guest range [start, end) and code hash.
+    if (kind === 7) return { offset: 0, kind: "leaf", start: value >>> 0, end: offset >>> 0 };
+    if (kind === 8) return { offset: 0, kind: "leafHash", lo: offset >>> 0, hi: value >>> 0 };
     return { offset, kind: "dispatch" };
   });
   const at = p + 24 + 4 * (entryCount + 3 * relocCount);

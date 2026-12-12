@@ -1,0 +1,61 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -9881,9 +9881,36 @@ inline u32 FindRegionIndex(u32 pc)
+   return FindRegionIndexSlow(pc, slot);
+ }
+ 
++// Bytes of the region modules queued or waiting to install. The page reads it to limit what
++// it queues, because freed wasm memory is never returned to the host.
++std::atomic<u32> s_region_held_bytes{0};
++
++// Subtracts its share of s_region_held_bytes when the region goes away.
++class HeldRegionBytes
++{
++public:
++  HeldRegionBytes() = default;
++  explicit HeldRegionBytes(u32 size) : m_size(size)
++  {
++    s_region_held_bytes.fetch_add(size, std::memory_order_relaxed);
++  }
++  HeldRegionBytes(HeldRegionBytes&& other) noexcept : m_size(std::exchange(other.m_size, 0)) {}
++  HeldRegionBytes& operator=(HeldRegionBytes&& other) noexcept
++  {
++    s_region_held_bytes.fetch_sub(m_size, std::memory_order_relaxed);
++    m_size = std::exchange(other.m_size, 0);
++    return *this;
++  }
++  ~HeldRegionBytes() { s_region_held_bytes.fetch_sub(m_size, std::memory_order_relaxed); }
++
++private:
++  u32 m_size = 0;
++};
++
+ struct PendingRegion
+ {
+   std::vector<u8> bytes;
++  HeldRegionBytes held;
+   std::vector<u32> entries;
+   std::vector<u32> ranges;
+   std::vector<RegionMember> members;
+@@ -11368,7 +11395,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_AotQueueRegion(const u8* bytes,
+                                                                u32 layout_hash, u32 ram_base,
+                                                                u32 l1_base)
+ {
+-  PendingRegion pending{std::vector<u8>(bytes, bytes + size),
++  PendingRegion pending{std::vector<u8>(bytes, bytes + size), HeldRegionBytes(size),
+                         std::vector<u32>(entries, entries + entry_count),
+                         std::vector<u32>(ranges, ranges + 2 * std::size_t{range_count}),
+                         {}};
+@@ -11405,6 +11432,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_AotQueueRegion(const u8* bytes,
+   s_regions_queued.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
++extern "C" EMSCRIPTEN_KEEPALIVE u32 DolphinWeb_AotHeldRegionBytes()
++{
++  return s_region_held_bytes.load(std::memory_order_relaxed);
++}
++
+ // wasmjit=region: run installed regions (off by default).
+ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_JitSetRegionsEnabled(int enabled)
+ {

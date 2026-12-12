@@ -168,7 +168,7 @@ const wasmCompileFlags =
   `-DDOLPHIN_WEB_DET_TRACE=${detTrace} ` +
   sourcePathFlags.join(" ");
 const wasmDebugProbeFlags = "-O0 -fno-lto";
-// Dolphin's per-game settings (patch 0097): the GameCube discs' INIs with
+// Dolphin's per-game settings (patch 0097): the GameCube and Wii discs' INIs with
 // only the allowlisted keys (tools/gamesettings-allowlist.json), embedded at
 // /dolphin-sys/GameSettings where GameConfigLoader looks for them.
 const gameSettingsDir = resolve(buildDir, "gamesettings");
@@ -271,6 +271,9 @@ if (process.env.PROFILING_FUNCS === "1") {
   cmakeArgs.push("-DDOLPHIN_WASM_PROFILING_FUNCS=ON");
   cmakeArgs.push("-DCMAKE_EXE_LINKER_FLAGS:STRING=--profiling-funcs");
   console.log("PROFILING_FUNCS=1 -> core will be built with a wasm name section");
+} else {
+  // CMakeCache.txt would otherwise keep the profiling values of an earlier build.
+  cmakeArgs.push("-UDOLPHIN_WASM_PROFILING_FUNCS", "-UCMAKE_EXE_LINKER_FLAGS");
 }
 
 if (existsSync(bridgeSource)) {

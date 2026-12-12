@@ -1,0 +1,658 @@
+diff --git a/Source/Core/VideoCommon/CMakeLists.txt b/Source/Core/VideoCommon/CMakeLists.txt
+--- a/Source/Core/VideoCommon/CMakeLists.txt
++++ b/Source/Core/VideoCommon/CMakeLists.txt
+@@ -201,6 +201,8 @@ add_library(videocommon
+   VertexLoader.h
+   VertexLoaderBase.cpp
+   VertexLoaderBase.h
++  VertexLoaderColumnar.cpp
++  VertexLoaderColumnar.h
+   VertexLoaderManager.cpp
+   VertexLoaderManager.h
+   VertexLoaderUtils.h
+diff --git a/Source/Core/VideoCommon/VertexLoaderBase.cpp b/Source/Core/VideoCommon/VertexLoaderBase.cpp
+--- a/Source/Core/VideoCommon/VertexLoaderBase.cpp
++++ b/Source/Core/VideoCommon/VertexLoaderBase.cpp
+@@ -27,6 +27,8 @@
+ #include "VideoCommon/VertexLoaderX64.h"
+ #elif defined(_M_ARM_64)
+ #include "VideoCommon/VertexLoaderARM64.h"
++#else
++#include "VideoCommon/VertexLoaderColumnar.h"
+ #endif
+ 
+ // a hacky implementation to compare two vertex loaders
+@@ -248,6 +250,8 @@ std::unique_ptr<VertexLoaderBase> VertexLoaderBase::CreateVertexLoader(const TVt
+   native_loader = std::make_unique<VertexLoaderX64>(vtx_desc, vtx_attr);
+ #elif defined(_M_ARM_64)
+   native_loader = std::make_unique<VertexLoaderARM64>(vtx_desc, vtx_attr);
++#else
++  native_loader = std::make_unique<VertexLoaderColumnar>(vtx_desc, vtx_attr);
+ #endif
+ 
+   // Use the software loader as a fallback
+diff --git a/Source/Core/VideoCommon/VertexLoaderColumnar.cpp b/Source/Core/VideoCommon/VertexLoaderColumnar.cpp
+new file mode 100644
+--- /dev/null
++++ b/Source/Core/VideoCommon/VertexLoaderColumnar.cpp
+@@ -0,0 +1,557 @@
++// Copyright 2026 Dolphin Emulator Project (wasm-dolphin fork)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "VideoCommon/VertexLoaderColumnar.h"
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++#include <limits>
++#include <type_traits>
++
++#ifdef __wasm_simd128__
++#include <wasm_simd128.h>
++#endif
++
++#include "Common/Assert.h"
++#include "Common/CommonTypes.h"
++#include "Common/Inline.h"
++#include "Common/Swap.h"
++
++#include "VideoCommon/VertexLoaderManager.h"
++#include "VideoCommon/VertexLoader_Color.h"
++#include "VideoCommon/VertexLoader_Normal.h"
++#include "VideoCommon/VertexLoader_Position.h"
++#include "VideoCommon/VertexLoader_TextCoord.h"
++
++namespace
++{
++using Column = VertexLoaderColumnar::Column;
++using ColumnFunction = VertexLoaderColumnar::ColumnFunction;
++using Run = VertexLoaderColumnar::Run;
++
++template <typename T>
++DOLPHIN_FORCE_INLINE T ReadBigEndian(const u8* data)
++{
++  T value;
++  std::memcpy(&value, data, sizeof(T));
++  return Common::FromBigEndian(value);
++}
++
++// Where the attribute's data is: in the vertex itself, or in the array entry it indexes.
++struct Direct
++{
++  explicit Direct(const Column&) {}
++  const u8* Locate(const u8* src) { return src; }
++
++  static constexpr bool drops_vertex = false;
++};
++
++template <typename I>
++struct Indexed
++{
++  explicit Indexed(const Column& column)
++      : base(VertexLoaderManager::cached_arraybases[column.array] + column.array_offset),
++        stride(g_main_cp_state.array_strides[column.array])
++  {
++  }
++  const u8* Entry(I index) const { return base + index * stride; }
++  const u8* Locate(const u8* src) { return Entry(ReadBigEndian<I>(src)); }
++
++  const u8* base;
++  u32 stride;
++  static constexpr bool drops_vertex = false;
++};
++
++// A position index of all ones drops its vertex.
++template <typename I>
++struct IndexedPosition
++{
++  explicit IndexedPosition(const Column& column) : array(column) {}
++  const u8* Locate(const u8* src)
++  {
++    const I index = ReadBigEndian<I>(src);
++    drops_vertex |= index == std::numeric_limits<I>::max();
++    return array.Entry(index);
++  }
++
++  Indexed<I> array;
++  bool drops_vertex = false;
++};
++
++template <typename Decode>
++DOLPHIN_FORCE_INLINE void ForEachVertex(const Column& column, const Run& run, Decode decode)
++{
++  // Local copies, because the compiler has to assume that writes to dst modify `run`.
++  const u32 src_stride = run.src_stride;
++  const u32 dst_stride = run.dst_stride;
++  const u8* src = run.src + column.src_offset;
++  u8* dst = run.dst + column.dst_offset;
++  for (u32 left = run.count; left != 0; left--, src += src_stride, dst += dst_stride)
++    decode(src, dst);
++}
++
++// Must not write past the N components: the next attribute may already be decoded.
++#ifdef __wasm_simd128__
++template <typename T, u32 N>
++class FloatDecoder
++{
++public:
++  explicit FloatDecoder(float scale) : m_scale(wasm_f32x4_splat(scale)) {}
++
++  // Reads up to four bytes past the components, like the JIT loaders.
++  DOLPHIN_FORCE_INLINE void Decode(const u8* data, u8* dst) const
++  {
++    v128_t lanes = wasm_i8x16_swizzle(Load(data), wasm_v128_load(LANE_OF_BYTE.data()));
++    if constexpr (std::is_integral_v<T>)
++    {
++      if constexpr (std::is_signed_v<T>)
++        lanes = wasm_i32x4_shr(lanes, 8 * (sizeof(u32) - sizeof(T)));
++      lanes = wasm_f32x4_mul(wasm_f32x4_convert_i32x4(lanes), m_scale);
++    }
++
++    if constexpr (N == 1)
++      wasm_v128_store32_lane(dst, lanes, 0);
++    else
++      wasm_v128_store64_lane(dst, lanes, 0);
++    if constexpr (N == 3)
++      wasm_v128_store32_lane(dst + 2 * sizeof(float), lanes, 2);
++  }
++
++private:
++  static v128_t Load(const u8* data)
++  {
++    if constexpr (N * sizeof(T) <= 4)
++      return wasm_v128_load32_zero(data);
++    else if constexpr (N * sizeof(T) <= 8)
++      return wasm_v128_load64_zero(data);
++    else
++      return wasm_v128_load(data);
++  }
++
++  // Shuffle that byte-swaps component i into 32-bit lane i. Signed components go to the
++  // top of the lane so that an arithmetic shift extends the sign. 0xFF gives a zero byte.
++  static constexpr std::array<u8, 16> LANE_OF_BYTE = [] {
++    std::array<u8, 16> shuffle;
++    shuffle.fill(0xFF);
++    const u32 first = std::is_signed_v<T> ? sizeof(u32) - sizeof(T) : 0;
++    for (u32 i = 0; i < N; i++)
++    {
++      for (u32 byte = 0; byte < sizeof(T); byte++)
++      {
++        shuffle[i * sizeof(u32) + first + byte] =
++            static_cast<u8>(i * sizeof(T) + sizeof(T) - 1 - byte);
++      }
++    }
++    return shuffle;
++  }();
++
++  v128_t m_scale;
++};
++#else
++template <typename T, u32 N>
++class FloatDecoder
++{
++public:
++  explicit FloatDecoder(float scale) : m_scale(scale) {}
++
++  DOLPHIN_FORCE_INLINE void Decode(const u8* data, u8* dst) const
++  {
++    for (u32 i = 0; i < N; i++)
++    {
++      const float value = ToFloat(ReadBigEndian<T>(data + i * sizeof(T)));
++      std::memcpy(dst + i * sizeof(float), &value, sizeof(float));
++    }
++  }
++
++private:
++  float ToFloat(T component) const
++  {
++    if constexpr (std::is_integral_v<T>)
++      return component * m_scale;
++    else
++      return component;
++  }
++
++  float m_scale;
++};
++#endif
++
++template <typename Source, typename T, u32 N>
++bool LoadFloats(const Column& column, const Run& run)
++{
++  Source source(column);
++  const FloatDecoder<T, N> decoder(column.scale);
++  ForEachVertex(column, run,
++                [&](const u8* src, u8* dst) { decoder.Decode(source.Locate(src), dst); });
++  return source.drops_vertex;
++}
++
++// Same conversions as VertexLoader_Color.cpp, with R, G, B, A in memory order.
++constexpr u32 ALPHA_MASK = 0xFF000000;
++
++// RRRRRGGG GGGBBBBB
++u32 DecodeRGB565(const u8* data)
++{
++  const u32 val = Common::swap16(data);
++  u32 col = (val >> 8) & 0x0000F8;
++  col |= (val << 5) & 0x00FC00;
++  col |= (val << 19) & 0xF80000;
++  col |= (col >> 5) & 0x070007;
++  col |= (col >> 6) & 0x000300;
++  return col | ALPHA_MASK;
++}
++
++u32 DecodeRGBA8888(const u8* data)
++{
++  u32 col;
++  std::memcpy(&col, data, sizeof(col));
++  return col;
++}
++
++// RGB888 and RGB888x. VertexLoader also reads the fourth byte in both.
++u32 DecodeRGB888(const u8* data)
++{
++  return DecodeRGBA8888(data) | ALPHA_MASK;
++}
++
++// BARG when read as a little endian u16
++u32 DecodeRGBA4444(const u8* data)
++{
++  u16 raw;
++  std::memcpy(&raw, data, sizeof(raw));
++  const u32 val = raw;
++  u32 col = val & 0x00F0;
++  col |= (val & 0x000F) << 12;
++  col |= (val & 0xF000) << 8;
++  col |= (val & 0x0F00) << 20;
++  return col | (col >> 4);
++}
++
++// RRRRRRGG GGGGBBBB BBAAAAAA
++u32 DecodeRGBA6666(const u8* data)
++{
++  const u32 val = Common::swap24(data);
++  u32 col = (val >> 16) & 0x000000FC;
++  col |= (val >> 2) & 0x0000FC00;
++  col |= (val << 12) & 0x00FC0000;
++  col |= (val << 26) & 0xFC000000;
++  return col | ((col >> 6) & 0x03030303);
++}
++
++template <typename Source, u32 (*Decode)(const u8*)>
++bool LoadColors(const Column& column, const Run& run)
++{
++  Source source(column);
++  ForEachVertex(column, run, [&](const u8* src, u8* dst) {
++    const u32 color = Decode(source.Locate(src));
++    std::memcpy(dst, &color, sizeof(color));
++  });
++  return false;
++}
++
++bool LoadPosMatrixIndex(const Column& column, const Run& run)
++{
++  ForEachVertex(column, run, [](const u8* src, u8* dst) {
++    const u32 index = *src & 0x3f;
++    std::memcpy(dst, &index, sizeof(index));
++  });
++  return false;
++}
++
++// The texture matrix index goes in the third component; missing ones before it are zero.
++template <u32 Missing>
++bool LoadTexMatrixIndex(const Column& column, const Run& run)
++{
++  ForEachVertex(column, run, [](const u8* src, u8* dst) {
++    const std::array<float, 3> coords{0.0f, 0.0f, static_cast<float>(*src & 0x3f)};
++    std::memcpy(dst, &coords[2 - Missing], (Missing + 1) * sizeof(float));
++  });
++  return false;
++}
++
++template <typename Source, u32 N>
++ColumnFunction FloatLoader(ComponentFormat format)
++{
++  switch (format)
++  {
++  case ComponentFormat::UByte:
++    return LoadFloats<Source, u8, N>;
++  case ComponentFormat::Byte:
++    return LoadFloats<Source, s8, N>;
++  case ComponentFormat::UShort:
++    return LoadFloats<Source, u16, N>;
++  case ComponentFormat::Short:
++    return LoadFloats<Source, s16, N>;
++  default:
++    // Float, and the invalid formats that are read as floats
++    return LoadFloats<Source, float, N>;
++  }
++}
++
++template <typename Source>
++ColumnFunction FloatLoader(ComponentFormat format, u32 components)
++{
++  switch (components)
++  {
++  case 1:
++    return FloatLoader<Source, 1>(format);
++  case 2:
++    return FloatLoader<Source, 2>(format);
++  default:
++    return FloatLoader<Source, 3>(format);
++  }
++}
++
++ColumnFunction FloatLoader(VertexComponentFormat type, ComponentFormat format, u32 components)
++{
++  switch (type)
++  {
++  case VertexComponentFormat::Index8:
++    return FloatLoader<Indexed<u8>>(format, components);
++  case VertexComponentFormat::Index16:
++    return FloatLoader<Indexed<u16>>(format, components);
++  default:
++    return FloatLoader<Direct>(format, components);
++  }
++}
++
++ColumnFunction PositionLoader(VertexComponentFormat type, ComponentFormat format, u32 components)
++{
++  switch (type)
++  {
++  case VertexComponentFormat::Index8:
++    return FloatLoader<IndexedPosition<u8>>(format, components);
++  case VertexComponentFormat::Index16:
++    return FloatLoader<IndexedPosition<u16>>(format, components);
++  default:
++    return FloatLoader<Direct>(format, components);
++  }
++}
++
++// Null for an invalid format.
++template <typename Source>
++ColumnFunction ColorLoader(ColorFormat format)
++{
++  switch (format)
++  {
++  case ColorFormat::RGB565:
++    return LoadColors<Source, DecodeRGB565>;
++  case ColorFormat::RGB888:
++  case ColorFormat::RGB888x:
++    return LoadColors<Source, DecodeRGB888>;
++  case ColorFormat::RGBA4444:
++    return LoadColors<Source, DecodeRGBA4444>;
++  case ColorFormat::RGBA6666:
++    return LoadColors<Source, DecodeRGBA6666>;
++  case ColorFormat::RGBA8888:
++    return LoadColors<Source, DecodeRGBA8888>;
++  default:
++    return nullptr;
++  }
++}
++
++ColumnFunction ColorLoader(VertexComponentFormat type, ColorFormat format)
++{
++  switch (type)
++  {
++  case VertexComponentFormat::Index8:
++    return ColorLoader<Indexed<u8>>(format);
++  case VertexComponentFormat::Index16:
++    return ColorLoader<Indexed<u16>>(format);
++  default:
++    return ColorLoader<Direct>(format);
++  }
++}
++
++u32 ComponentSize(ComponentFormat format)
++{
++  switch (format)
++  {
++  case ComponentFormat::UByte:
++  case ComponentFormat::Byte:
++    return 1;
++  case ComponentFormat::UShort:
++  case ComponentFormat::Short:
++    return 2;
++  default:
++    return 4;
++  }
++}
++
++// The fraction bits of a normal depend on its format, as in FracAdjust (VertexLoader_Normal.cpp).
++float NormalScale(ComponentFormat format)
++{
++  switch (format)
++  {
++  case ComponentFormat::UByte:
++    return 1.0f / (1u << 7);
++  case ComponentFormat::Byte:
++    return 1.0f / (1u << 6);
++  case ComponentFormat::UShort:
++    return 1.0f / (1u << 15);
++  case ComponentFormat::Short:
++    return 1.0f / (1u << 14);
++  default:
++    return 1.0f;
++  }
++}
++}  // Anonymous namespace
++
++VertexLoaderColumnar::VertexLoaderColumnar(const TVtxDesc& vtx_desc, const VAT& vtx_attr)
++    : VertexLoaderBase(vtx_desc, vtx_attr), m_generic(vtx_desc, vtx_attr)
++{
++  m_native_vtx_decl = m_generic.m_native_vtx_decl;
++  m_columnar = BuildColumns();
++}
++
++// Returns false if an attribute has no column function. The order is that of a GC vertex.
++bool VertexLoaderColumnar::BuildColumns()
++{
++  const PortableVertexDeclaration& native = m_native_vtx_decl;
++  u32 src_offset = 0;
++
++  if (m_VtxDesc.low.PosMatIdx)
++  {
++    m_columns.push_back({LoadPosMatrixIndex, src_offset, static_cast<u32>(native.posmtx.offset)});
++    src_offset++;
++  }
++
++  for (u32 i = 0; i < m_VtxDesc.low.TexMatIdx.Size(); i++)
++  {
++    if (!m_VtxDesc.low.TexMatIdx[i])
++      continue;
++
++    u32 coords = 0;
++    if (m_VtxDesc.high.TexCoord[i] != VertexComponentFormat::NotPresent)
++      coords = m_VtxAttr.GetTexElements(i) == TexComponentCount::ST ? 2 : 1;
++    static constexpr std::array<ColumnFunction, 3> load_after_coords{
++        LoadTexMatrixIndex<2>, LoadTexMatrixIndex<1>, LoadTexMatrixIndex<0>};
++    const u32 dst_offset = native.texcoords[i].offset + coords * sizeof(float);
++    m_columns.push_back({load_after_coords[coords], src_offset, dst_offset});
++    src_offset++;
++  }
++
++  const VertexComponentFormat pos_type = m_VtxDesc.low.Position;
++  const ComponentFormat pos_format = m_VtxAttr.g0.PosFormat;
++  const CoordComponentCount pos_elements = m_VtxAttr.g0.PosElements;
++  m_columns.push_back({PositionLoader(pos_type, pos_format, native.position.components),
++                       src_offset, static_cast<u32>(native.position.offset), CPArray::Position, 0,
++                       1.0f / (1u << m_VtxAttr.g0.PosFrac)});
++  src_offset += VertexLoader_Position::GetSize(pos_type, pos_format, pos_elements);
++
++  const VertexComponentFormat normal_type = m_VtxDesc.low.Normal;
++  if (normal_type != VertexComponentFormat::NotPresent)
++  {
++    const ComponentFormat format = m_VtxAttr.g0.NormalFormat;
++    const NormalComponentCount elements = m_VtxAttr.g0.NormalElements;
++    const bool index3 = m_VtxAttr.g0.NormalIndex3;
++    const u32 vectors = elements == NormalComponentCount::NTB ? 3 : 1;
++    const u32 vector_size = 3 * ComponentSize(format);
++    const u32 index_size = normal_type == VertexComponentFormat::Index16 ? 2 : 1;
++    for (u32 i = 0; i < vectors; i++)
++    {
++      Column column{FloatLoader(normal_type, format, 3), src_offset,
++                    static_cast<u32>(native.normals[i].offset), CPArray::Normal, 0,
++                    NormalScale(format)};
++      // Tangent and binormal follow the normal; with three indices each has its own entry.
++      if (!IsIndexed(normal_type))
++        column.src_offset += i * vector_size;
++      else
++        column.array_offset = i * vector_size;
++      if (IsIndexed(normal_type) && index3)
++        column.src_offset += i * index_size;
++      m_columns.push_back(column);
++    }
++    src_offset += VertexLoader_Normal::GetSize(normal_type, format, elements, index3);
++  }
++
++  for (u8 i = 0; i < m_VtxDesc.low.Color.Size(); i++)
++  {
++    const VertexComponentFormat type = m_VtxDesc.low.Color[i];
++    if (type == VertexComponentFormat::NotPresent)
++      continue;
++
++    const ColorFormat format = m_VtxAttr.GetColorFormat(i);
++    const ColumnFunction load = ColorLoader(type, format);
++    if (load == nullptr)
++      return false;
++    m_columns.push_back(
++        {load, src_offset, static_cast<u32>(native.colors[i].offset), CPArray::Color0 + i});
++    src_offset += VertexLoader_Color::GetSize(type, format);
++  }
++
++  for (u8 i = 0; i < m_VtxDesc.high.TexCoord.Size(); i++)
++  {
++    const VertexComponentFormat type = m_VtxDesc.high.TexCoord[i];
++    if (type == VertexComponentFormat::NotPresent)
++      continue;
++
++    const ComponentFormat format = m_VtxAttr.GetTexFormat(i);
++    const TexComponentCount elements = m_VtxAttr.GetTexElements(i);
++    const u32 components = elements == TexComponentCount::ST ? 2 : 1;
++    m_columns.push_back({FloatLoader(type, format, components), src_offset,
++                         static_cast<u32>(native.texcoords[i].offset), CPArray::TexCoord0 + i, 0,
++                         1.0f / (1u << m_VtxAttr.GetTexFrac(i))});
++    src_offset += VertexLoader_TextCoord::GetSize(type, format, elements);
++  }
++
++  ASSERT(src_offset == m_vertex_size);
++  return true;
++}
++
++int VertexLoaderColumnar::RunVertices(const u8* src, u8* dst, int count)
++{
++  m_numLoadedVertices += count;
++  if (!m_columnar)
++    return m_generic.RunVertices(src, dst, count);
++
++  const Run run{src, dst, static_cast<u32>(count), m_vertex_size,
++                static_cast<u32>(m_native_vtx_decl.stride)};
++  for (const Column& column : m_columns)
++  {
++    const bool drops_vertex = column.load(column, run);
++    if (drops_vertex)
++      return m_generic.RunVertices(src, dst, count);
++  }
++
++  CacheLastVertices(run);
++  return count;
++}
++
++// VertexLoaderManager reads the last three positions (zfreeze) and the last normals.
++void VertexLoaderColumnar::CacheLastVertices(const Run& run) const
++{
++  if (run.count == 0)
++    return;
++
++  const PortableVertexDeclaration& native = m_native_vtx_decl;
++  const u8* const last = run.dst + (run.count - 1) * run.dst_stride;
++
++  // Constant sizes: a memcpy of variable size is a call in WebAssembly.
++  const bool has_z = native.position.components == 3;
++  const u32 positions = std::min<u32>(run.count, VertexLoaderManager::position_cache.size());
++  for (u32 i = 0; i < positions; i++)
++  {
++    const u8* vertex = last - i * run.dst_stride;
++    const u8* position = vertex + native.position.offset;
++    float* cached = VertexLoaderManager::position_cache[i].data();
++    std::memcpy(cached, position, 2 * sizeof(float));
++    if (has_z)
++      std::memcpy(cached + 2, position + 2 * sizeof(float), sizeof(float));
++    if (native.posmtx.enable)
++    {
++      std::memcpy(&VertexLoaderManager::position_matrix_index_cache[i],
++                  vertex + native.posmtx.offset, sizeof(u32));
++    }
++  }
++
++  const std::array<float*, 3> normal_caches{VertexLoaderManager::normal_cache.data(),
++                                            VertexLoaderManager::tangent_cache.data(),
++                                            VertexLoaderManager::binormal_cache.data()};
++  for (size_t i = 0; i < normal_caches.size(); i++)
++  {
++    if (native.normals[i].enable)
++      std::memcpy(normal_caches[i], last + native.normals[i].offset, 3 * sizeof(float));
++  }
++}
+diff --git a/Source/Core/VideoCommon/VertexLoaderColumnar.h b/Source/Core/VideoCommon/VertexLoaderColumnar.h
+new file mode 100644
+--- /dev/null
++++ b/Source/Core/VideoCommon/VertexLoaderColumnar.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 Dolphin Emulator Project (wasm-dolphin fork)
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Common/CommonTypes.h"
++#include "Common/SmallVector.h"
++#include "VideoCommon/CPMemory.h"
++#include "VideoCommon/VertexLoader.h"
++#include "VideoCommon/VertexLoaderBase.h"
++
++// Vertex loader for hosts without a JIT one. Decodes a run one attribute at a time
++// instead of making a call per attribute and vertex like VertexLoader.
++class VertexLoaderColumnar : public VertexLoaderBase
++{
++public:
++  // The vertices of one RunVertices call.
++  struct Run
++  {
++    const u8* src;
++    u8* dst;
++    u32 count;
++    u32 src_stride;
++    u32 dst_stride;
++  };
++
++  struct Column;
++  // True if the run has a vertex that must not be drawn; the generic loader then takes it.
++  using ColumnFunction = bool (*)(const Column& column, const Run& run);
++
++  struct Column
++  {
++    ColumnFunction load;
++    u32 src_offset;  // in a GC vertex
++    u32 dst_offset;  // in a native vertex
++    // Only for indexed attributes.
++    CPArray array = CPArray::Position;
++    u32 array_offset = 0;
++    float scale = 1.0f;
++  };
++
++  VertexLoaderColumnar(const TVtxDesc& vtx_desc, const VAT& vtx_attr);
++
++  int RunVertices(const u8* src, u8* dst, int count) override;
++
++private:
++  // 1 position matrix index, 8 texture matrix indices, 1 position, 3 normals, 2 colors and
++  // 8 texture coordinates.
++  static constexpr size_t MAX_COLUMNS = 23;
++
++  bool BuildColumns();
++  void CacheLastVertices(const Run& run) const;
++
++  // Defines the native vertex layout and loads whatever the columns do not support.
++  VertexLoader m_generic;
++  Common::SmallVector<Column, MAX_COLUMNS> m_columns;
++  bool m_columnar = false;
++};

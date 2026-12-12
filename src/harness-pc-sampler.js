@@ -6,13 +6,14 @@
 // profiler, no message to the core). The result is a histogram of guest PCs:
 // where the emulated CPU spends its time, by real-time sampling.
 const SOURCE = `onmessage = (e) => {
-  const { buffer, ctl, pcAddress, periodMs } = e.data;
+  const { buffer, ctl, pcAddress, periodMs, spin } = e.data;
   const u32 = new Uint32Array(buffer), flag = new Int32Array(ctl), sleeper = new Int32Array(new SharedArrayBuffer(4));
   const counts = new Map();
   let n = 0, outside = 0, same = 0, last = -1;
   const t0 = performance.now();
   while (Atomics.load(flag, 0) === 0) {
-    Atomics.wait(sleeper, 0, 0, periodMs);
+    if (spin) { const until = performance.now() + periodMs; while (performance.now() < until); }
+    else Atomics.wait(sleeper, 0, 0, periodMs);
     const pc = u32[pcAddress >>> 2];
     if (pc < 0x80000000 || pc >= 0x81800000) { outside++; continue; }
     n++;
@@ -23,7 +24,8 @@ const SOURCE = `onmessage = (e) => {
   postMessage({ n, outside, same, ms: performance.now() - t0, counts: [...counts.entries()] });
 };`;
 
-export function startPcSampler({ buffer, pcAddress, periodMs = 0.25 }) {
+// spin busy-waits between samples on a whole core; Atomics.wait gives a few hundred per second.
+export function startPcSampler({ buffer, pcAddress, periodMs = 0.25, spin = false }) {
   if (typeof SharedArrayBuffer === "undefined" || !(buffer instanceof SharedArrayBuffer)) {
     throw new Error("the guest-PC sampler needs a shared wasm heap (cpu=dual or cpu=single with threads)");
   }
@@ -36,7 +38,7 @@ export function startPcSampler({ buffer, pcAddress, periodMs = 0.25 }) {
     worker.onmessage = (e) => { resolve(e.data); worker.terminate(); };
     worker.onerror = (e) => { reject(new Error(e.message || "pc sampler failed")); worker.terminate(); };
   });
-  worker.postMessage({ buffer, ctl, pcAddress, periodMs });
+  worker.postMessage({ buffer, ctl, pcAddress, periodMs, spin });
   return {
     stop() {
       Atomics.store(new Int32Array(ctl), 0, 1);

@@ -37,6 +37,9 @@ export const AUDIO_PCM_HEADER = Object.freeze({
   PRODUCER_SURPLUS_FRAMES: 18,
   RESAMPLED_FRAMES: 19,
   RESAMPLE_EXTRA_FRAMES: 20,
+  STRETCHED_FRAMES: 21,
+  // Fill under which the consumer stretches; 0 turns the stretch off.
+  STRETCH_FLOOR_FRAMES: 22,
 });
 
 // The consumer's rate control is bounded to +1 % (+17 cents), the default
@@ -146,6 +149,7 @@ export function consumeAudioPcm(
     Atomics.store(header, AUDIO_PCM_HEADER.EPOCH_ACK, epoch | 0);
     outputLeft.fill(0, 0, count);
     outputRight.fill(0, 0, count);
+    result.stretcher?.reset();
     result.consumedFrames = 0;
     result.underrunFrames = 0;
     result.flushed = true;
@@ -156,6 +160,7 @@ export function consumeAudioPcm(
   if ((Atomics.load(header, AUDIO_PCM_HEADER.STATE) | 0) !== AUDIO_PCM_STATE_RUNNING) {
     outputLeft.fill(0, 0, count);
     outputRight.fill(0, 0, count);
+    result.stretcher?.reset();
     result.consumedFrames = 0;
     result.underrunFrames = 0;
     result.flushed = false;
@@ -163,16 +168,39 @@ export function consumeAudioPcm(
     return result;
   }
 
+  const ratePpm = Math.max(0, Math.min(AUDIO_PCM_RATE_CEILING_PPM, Atomics.load(header, AUDIO_PCM_HEADER.RATE_PPM) | 0));
+  const stretcher = result.stretcher;
+  const stretchFloor = stretcher ? Atomics.load(header, AUDIO_PCM_HEADER.STRETCH_FLOOR_FRAMES) | 0 : 0;
+  const stretchRatio = stretchFloor > 0 ? stretcher.ratioFor(audioPcmAvailableFrames(header), stretchFloor, count) : 1;
+  let offset = 0;
+  if (stretcher && (stretchRatio < 1 || stretcher.active)) {
+    const before = Atomics.load(header, AUDIO_PCM_HEADER.CONSUMED_FRAMES) >>> 0;
+    offset = stretcher.render(ring, outputLeft, outputRight, count, stretchRatio);
+    Atomics.add(header, AUDIO_PCM_HEADER.STRETCHED_FRAMES, offset);
+    if (result.frac) result.frac = 0;
+    if (stretcher.active) {
+      const underrun = count - offset;
+      if (underrun > 0) {
+        Atomics.add(header, AUDIO_PCM_HEADER.UNDERRUN_FRAMES, underrun);
+        Atomics.add(header, AUDIO_PCM_HEADER.UNDERRUN_EVENTS, 1);
+      }
+      result.consumedFrames = ((Atomics.load(header, AUDIO_PCM_HEADER.CONSUMED_FRAMES) >>> 0) - before) >>> 0;
+      result.underrunFrames = underrun;
+      result.flushed = false;
+      result.epoch = epoch;
+      return result;
+    }
+  }
+
   const capacity = Atomics.load(header, AUDIO_PCM_HEADER.CAPACITY_FRAMES) >>> 0;
   const read = Atomics.load(header, AUDIO_PCM_HEADER.READ_INDEX) >>> 0;
   const available = Math.min(capacity, audioPcmAvailableFrames(header));
-  const ratePpm = Math.max(0, Math.min(AUDIO_PCM_RATE_CEILING_PPM, Atomics.load(header, AUDIO_PCM_HEADER.RATE_PPM) | 0));
   // rate control: 1 + ppm frames read per frame played, linear between two;
   // the position's fraction carries over in result.frac and is dropped (at
   // most half a frame) once the rate is back to 0
   const step = 1 + ratePpm * 1e-6;
   const frac = result.frac ?? 0;
-  if (ratePpm > 0 && available >= Math.ceil(frac + count * step) + 1) {
+  if (ratePpm > 0 && offset === 0 && available >= Math.ceil(frac + count * step) + 1) {
     for (let frame = 0; frame < count; frame += 1) {
       // each position from the start (no accumulated rounding)
       const pos = frac + frame * step;
@@ -195,19 +223,19 @@ export function consumeAudioPcm(
     return result;
   }
   if (result.frac) result.frac = 0;
-  const consumed = Math.min(count, available);
+  const consumed = Math.min(count - offset, available);
   for (let frame = 0; frame < consumed; frame += 1) {
     const src = ((read + frame) % capacity) * AUDIO_PCM_CHANNELS;
-    outputLeft[frame] = samples[src] / 32768;
-    outputRight[frame] = samples[src + 1] / 32768;
+    outputLeft[offset + frame] = samples[src] / 32768;
+    outputRight[offset + frame] = samples[src + 1] / 32768;
   }
-  outputLeft.fill(0, consumed, count);
-  outputRight.fill(0, consumed, count);
+  outputLeft.fill(0, offset + consumed, count);
+  outputRight.fill(0, offset + consumed, count);
   if (consumed > 0) {
     Atomics.add(header, AUDIO_PCM_HEADER.CONSUMED_FRAMES, consumed);
     Atomics.store(header, AUDIO_PCM_HEADER.READ_INDEX, (read + consumed) | 0);
   }
-  const underrun = count - consumed;
+  const underrun = count - offset - consumed;
   if (underrun > 0) {
     Atomics.add(header, AUDIO_PCM_HEADER.UNDERRUN_FRAMES, underrun);
     Atomics.add(header, AUDIO_PCM_HEADER.UNDERRUN_EVENTS, 1);
@@ -257,5 +285,6 @@ export function snapshotAudioPcmRing(ring) {
     producerSurplusFrames: Atomics.load(header, AUDIO_PCM_HEADER.PRODUCER_SURPLUS_FRAMES) >>> 0,
     resampledFrames: Atomics.load(header, AUDIO_PCM_HEADER.RESAMPLED_FRAMES) >>> 0,
     resampleExtraFrames: Atomics.load(header, AUDIO_PCM_HEADER.RESAMPLE_EXTRA_FRAMES) >>> 0,
+    stretchedFrames: Atomics.load(header, AUDIO_PCM_HEADER.STRETCHED_FRAMES) >>> 0,
   };
 }

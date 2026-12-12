@@ -326,8 +326,12 @@ test("committed Dolphin provenance and ABI manifests verify", () => {
   // 0212 (throttle rate trim) adds Core/WasmThrottleRate.h and is the first to
   // touch Mixer.cpp: 149.
   // 0219 (harness cache-miss counters) adds VideoCommon/WasmLoadStats.h: 150.
+  // 0223 is the first to touch ES.cpp and STM.cpp, 0225 AbstractStagingTexture.h, 0226
+  // adds VertexLoaderColumnar.cpp/.h and touches VertexLoaderBase.cpp, 0227 touches
+  // MMU.cpp: 157. 0229 touches WiimoteDevice.cpp: 158. 0230 touches MemoryUtil.h and
+  // CachedInterpreterEmitter.cpp/.h: 161.
   // Update deliberately when the series changes what it modifies.
-  assert.equal(result.vendorSnapshot.rootPaths, 150);
+  assert.equal(result.vendorSnapshot.rootPaths, 161);
   assert.equal(result.vendorSnapshot.submodulePaths, 2);
   assert.equal(result.core.abiVersion, 1);
   assert.equal(result.core.memoryContract.jsGlue.initialPages, 24576);

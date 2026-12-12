@@ -51,7 +51,7 @@ const SCAN_TABLE_MAX = 512;
 const TRIAL_BUDGET_PER_WORD = 32;
 // Blocks of the whole image: a real game has ~150 000; each costs memory in
 // the plan, so a pathological image (a branch every other word) is refused.
-export const MAX_BLOCKS = 400000;
+export const MAX_BLOCKS = 1600000;
 
 class Flags {
   constructor(image) {
@@ -523,13 +523,18 @@ function buildResult({ image, flags, entries, jumpTables, indirectSites, badStop
   const eFrom = [], eTo = [], eKind = [];
   const edge = (from, to, kind) => { eFrom.push(from); eTo.push(to); eKind.push(kind); };
   const succ = blockStart.map(() => []);
+  // Set when a block ends without a branch only because the next address is an entry.
+  const runsOnInto = new Int32Array(blockStart.length).fill(-1);
   for (let b = 0; b < blockStart.length; b++) {
     const last = blockEnd[b] - 4;
     const flow = decodeFlow(image.read32(last), last);
     const nextAddr = blockEnd[b];
     const intra = (to, kind) => { edge(b, to, kind); if (kind !== EDGE.call) succ[b].push(to); };
     if (!flow) {
-      if (index.has(nextAddr)) intra(index.get(nextAddr), EDGE.fall);
+      if (index.has(nextAddr)) {
+        runsOnInto[b] = index.get(nextAddr);
+        intra(runsOnInto[b], EDGE.fall);
+      }
       continue;
     }
     if (flow.kind === FLOW_BRANCH && index.has(flow.target)) {
@@ -545,23 +550,28 @@ function buildResult({ image, flags, entries, jumpTables, indirectSites, badStop
     if (fallsThrough(flow) && index.has(nextAddr)) intra(index.get(nextAddr), EDGE.fall);
   }
 
-  // Functions: blocks reachable from an entry without crossing calls or other entries.
+  // Functions: blocks reachable from an entry without crossing calls or other entries,
+  // except entries the code falls into, as in the compiler's register save/restore chains.
   const owner = new Int32Array(blockStart.length).fill(-1);
   const funcs = [];
+  const innerEntries = [];
   const sortedEntries = [...entries.keys()].filter((a) => index.has(a)).sort((a, b) => a - b);
   for (const entry of sortedEntries) {
     const f = funcs.length;
     const blocks = [];
-    const stack = [index.get(entry)];
+    const stack = [[index.get(entry), false]];
     while (stack.length) {
-      const b = stack.pop();
+      const [b, ranOn] = stack.pop();
       if (owner[b] !== -1) continue;
-      if (blocks.length && isEntry(blockStart[b])) continue;
+      if (blocks.length && isEntry(blockStart[b]) && !ranOn) continue;
       owner[b] = f;
       blocks.push(b);
-      for (const s of succ[b]) if (owner[s] === -1) stack.push(s);
+      for (const s of succ[b]) if (owner[s] === -1) stack.push([s, s === runsOnInto[b]]);
     }
-    if (!blocks.length) continue;
+    if (!blocks.length) {
+      innerEntries.push(entry);
+      continue;
+    }
     const e = entries.get(entry);
     funcs.push({ entry, blocks: blocks.sort((x, y) => x - y), confidence: e.confidence, sources: [...e.sources] });
   }
@@ -570,6 +580,7 @@ function buildResult({ image, flags, entries, jumpTables, indirectSites, badStop
     blocks: { start: blockStart, end: blockEnd, func: Array.from(owner) },
     edges: { from: eFrom, to: eTo, kind: eKind },
     functions: funcs,
+    innerEntries,
     jumpTables: [...jumpTables.values()].sort((a, b) => a.site - b.site),
     indirectSites: [...indirectSites.values()].sort((a, b) => a.site - b.site),
     badStops: [...badStops].sort((a, b) => a - b),

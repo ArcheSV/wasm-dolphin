@@ -17,13 +17,13 @@
 // jitter, is still read by the game. The core writes back what each poll
 // read, for the guests' feedback (applied input sequence, reception → poll
 // delay) and for tests (rising edges reported per button), plus the rumble
-// state the game set.
+// state the game set for the GameCube controller and the Wii Remote.
 //
 // Layout: DIRECT_PAD_PORTS blocks of DIRECT_PAD_SLOTS 32-bit slots. Mirror in
 // src/direct-pad.js; bump DIRECT_PAD_LAYOUT on any change.
 namespace DolphinWeb::DirectPad
 {
-constexpr std::uint32_t DIRECT_PAD_LAYOUT = 2;
+constexpr std::uint32_t DIRECT_PAD_LAYOUT = 3;
 constexpr int DIRECT_PAD_PORTS = 4;
 constexpr int DIRECT_PAD_SLOTS = 36;  // 144 bytes: f64 slots stay 8-byte aligned
 constexpr int DIRECT_PAD_BUTTONS = 12;
@@ -53,6 +53,7 @@ enum Slot : int
   REPORTED_MASK = 30,
   TAPS_HIGH = 31,
   EDGE_POLL_TIME = 32,   // f64 (32-33): poll time of the last rising edge reported
+  WII_RUMBLE = 34,       // 0 off, 1 on: the motor of Wii Remote <port + 1>
 };
 
 struct Block

@@ -17,7 +17,7 @@ import { imageFromDol } from "../src/aot-image.js";
 import { planDol } from "../src/aot-plan.js";
 import { coreStatus } from "../tools/core-artifacts.mjs";
 import { assembleRegion, claimEntries, regionModuleKey, paddedSleb, paddedUleb, patchRegionHeap, regionHeapOfBytes } from "../src/aot-region-module.js";
-import { coreAssembleOptions, coreRegionTranslator, translateWithContinuations } from "../src/aot-orchestrator.js";
+import { coreAssembleOptions, coreLinkLayout, coreRegionTranslator, translateWithContinuations } from "../src/aot-orchestrator.js";
 import { PRODUCTION_DISABLE_MASK } from "./helpers/jit-oracle.mjs";
 import { asm, assemble, buildDol } from "./aot-asm.mjs";
 import { HELPER_SIGNATURES, STOP, functionFragments, loadAotCore, regionGroups, seedGprs } from "./helpers/aot-core-equivalence.mjs";
@@ -50,11 +50,11 @@ function setup() {
 }
 
 // Every region of the plan, queued as P7 would (members with the plan's hashes).
-function queueAll(plan, maxFunctions = 100, chain = false, mask = undefined, fragmentEntries = false) {
+function queueAll(plan, maxFunctions = 100, chain = false, mask = undefined, fragmentEntries = false, link = null) {
   let entries = 0;
   for (const group of regionGroups(plan, maxFunctions)) {
     const fragments = group.flatMap(functionFragments(core, mask === undefined ? {} : { mask }));
-    const { bytes, entries: mapped } = assembleRegion(fragments, { helpers: HELPER_SIGNATURES, pcOffset: core.pcOffset, memoryPages: core.memoryPages, chain, fragmentEntries });
+    const { bytes, entries: mapped } = assembleRegion(fragments, { helpers: HELPER_SIGNATURES, pcOffset: core.pcOffset, memoryPages: core.memoryPages, chain, fragmentEntries, link });
     core.queueRegion(bytes, mapped.map(([pc]) => pc), group.map((f) => ({ ranges: f.ranges, hash: f.hash })));
     entries += mapped.length;
   }
@@ -575,6 +575,16 @@ test("a core shutdown forgets every region: installed, waiting and queued", { sk
 // returning to the dispatcher. One region per function here, so every call
 // and every return crosses regions.
 const chainSkip = skip || (!core?.has("DolphinWeb_JitRegionChainStats") && "core without region chaining (patch 0102)");
+// A call to a straight leaf is inlined, which would leave these tests without a real call.
+function withoutInlineLeaves(run) {
+  const toggle = core.module._DolphinWeb_AotInlineLeavesForTest;
+  toggle?.(0);
+  try {
+    return run();
+  } finally {
+    toggle?.(1);
+  }
+}
 function installedOnePerFunction() {
   const plan = setup();
   core.setRegionsEnabled(true);
@@ -593,7 +603,7 @@ function serviceAll() {
 }
 
 test("chained regions run a whole call in one dispatch, like the interpreter", { skip: chainSkip }, () => {
-  installedOnePerFunction();
+  withoutInlineLeaves(installedOnePerFunction);
   const reference = runCall(PROGRAM.labels.main, { regions: false });
   try {
     core.setRegionChaining(false);
@@ -641,6 +651,33 @@ test("chaining stops when downcount runs out, at the interpreter's state", { ski
   }
 });
 
+const leavesSkip = chainSkip || (!core?.module._DolphinWeb_AotInlineLeavesForTest && "core without inline leaves (compiler version 48)");
+test("a call to a straight leaf runs in the caller's region, and a rewrite of the leaf drops it (48)", { skip: leavesSkip }, () => {
+  const stats = () => Array.from(new Uint32Array(core.module.HEAPU8.buffer, core.module._DolphinWeb_RegionCallStats(-1), 6));
+  for (const maxFunctions of [1, 100]) {
+    const plan = setup();
+    core.module._DolphinWeb_AotForgetRegionsForTest?.();
+    core.setRegionsEnabled(true);
+    core.setRegionChaining(true);
+    queueAll(plan, maxFunctions, true);
+    serviceAll();
+    const reference = runCall(PROGRAM.labels.main, { regions: false });
+    core.module._DolphinWeb_RegionCallStats(1);
+    const got = runCall(PROGRAM.labels.main, { regions: true });
+    const [calls] = stats();
+    core.module._DolphinWeb_RegionCallStats(0);
+    assert.deepEqual(got.state, reference.state, `${maxFunctions} per region`);
+    assert.equal(got.downcount, reference.downcount, `${maxFunctions} per region: the leaf's cycles`);
+    assert.equal(got.interpreted, 0);
+    assert.equal(calls, 1, `${maxFunctions} per region: count is called, double is not`);
+    patchDouble();
+    core.invalidate(PROGRAM.labels.double, 4);
+    const patched = runCall(PROGRAM.labels.main, { regions: false });
+    assert.notDeepEqual(patched.state, reference.state);
+    assert.deepEqual(runCall(PROGRAM.labels.main, { regions: true }).state, patched.state, `${maxFunctions} per region: the new double runs`);
+  }
+});
+
 test("a dropped region is never chained to, even after a chain into it", { skip: chainSkip }, () => {
   installedOnePerFunction();
   core.setRegionChaining(true);
@@ -676,7 +713,7 @@ test("a loop across chained regions that never exits stops on downcount, like th
   for (const seg of image.segments) core.load(seg.start, seg.bytes);
   core.setRegionsEnabled(true);
   core.setRegionChaining(true);
-  queueAll(plan, 1, true);
+  withoutInlineLeaves(() => queueAll(plan, 1, true));
   serviceAll();
   for (const budget of [7, 100, 5000, 200000]) {
     core.reset(seedGprs(SPIN.labels.spin), SPIN.labels.spin, STOP, budget);
@@ -2109,7 +2146,7 @@ test("a region run starts at call depth 0 (0142)", { skip: callSkip }, () => {
   const stats = () => Array.from(new Uint32Array(core.module.HEAPU8.buffer, core.module._DolphinWeb_RegionCallStats(-1), 6));
   core.module._DolphinWeb_RegionCallStats(1);
   core.reset(seedGprs(PROGRAM.labels.main), PROGRAM.labels.main, STOP, 400000);
-  installedOnePerFunction();
+  withoutInlineLeaves(installedOnePerFunction);
   core.module._DolphinWeb_RegionCallDepthForTest(64);
   const got = runCall(PROGRAM.labels.main, { regions: true });
   const [calls, , , , capped] = stats();
@@ -2520,6 +2557,115 @@ test("0189: slots released by dropped regions and reused by others are never cha
   });
 });
 
+// With region links the modules read the chaining cache and only ask the core on a miss.
+const linkLayout = core ? coreLinkLayout(core.module) : null;
+const linkSkip = callSkip || (!linkLayout && "core without region links");
+function installLinked(program, text, maxFunctions = 1) {
+  const dol = buildDol({ textAddr: text, text: program.words, entry: program.labels.main });
+  const { image, entryPoint } = imageFromDol(dol);
+  const plan = planDol({ image, entryPoint, gameId: "TEST01", dolBytes: dol, options: { gapFill: false } });
+  for (const s of image.segments) core.load(s.start, s.bytes);
+  core.invalidate(text, 4 * program.words.length);
+  core.module._DolphinWeb_AotForgetRegionsForTest?.();
+  core.setRegionsEnabled(true);
+  core.setRegionChaining(true);
+  queueAll(plan, maxFunctions, true, PRODUCTION_DISABLE_MASK, true, linkLayout);
+  serviceAll();
+}
+function askedDuring(run) {
+  const before = core.regionChainStats();
+  const result = run();
+  const after = core.regionChainStats();
+  return { result, asked: (after.chained - before.chained) + (after.noRegion - before.noRegion) + (after.refused - before.refused) };
+}
+
+test("links: linked modules run like the interpreter, in one module and across modules, and stop asking the core", { skip: linkSkip }, () => {
+  withMask(PRODUCTION_DISABLE_MASK | CHAIN_CACHE | FRAGMENTS, () => {
+    for (const [name, program, text] of [["calls", CALLS, CALL_TEXT], ["virtual calls", elseProgram(30), ELSE_TEXT]]) {
+      for (const maxFunctions of [1, 100]) {
+        installLinked(program, text, maxFunctions);
+        const reference = runCall(program.labels.main, { regions: false });
+        const asked = [];
+        for (let round = 0; round < 3; round++) {
+          const { result, asked: n } = askedDuring(() => runCall(program.labels.main, { regions: true }));
+          assert.deepEqual(result.state, reference.state, `${name}, ${maxFunctions} per module, round ${round}`);
+          assert.equal(result.downcount, reference.downcount, `${name}, ${maxFunctions} per module, round ${round}`);
+          asked.push(n);
+        }
+        if (maxFunctions === 1) assert.ok(asked[2] < asked[0], `${name}: the core is asked less once the links are filled (${asked})`);
+      }
+    }
+    const questions = (n) => {
+      const program = elseProgram(n);
+      installLinked(program, ELSE_TEXT);
+      runCall(program.labels.main, { regions: true });
+      return askedDuring(() => runCall(program.labels.main, { regions: true })).asked;
+    };
+    const few = questions(30), many = questions(300);
+    assert.ok(many <= few + 2, `ten times the calls, as many questions (${few} -> ${many})`);
+  });
+});
+
+test("links: a region dropped, invalidated or unverified after its link was filled is never entered through it", { skip: linkSkip }, () => {
+  withMask(PRODUCTION_DISABLE_MASK | CHAIN_CACHE | FRAGMENTS, () => {
+    const program = elseProgram(20);
+    const reference = () => runCall(program.labels.main, { regions: false });
+    const at = program.labels.H;
+    const word = asm.addi(6, 6, 5); // H: r6 += 5 instead of 1
+    const rewrite = () => core.load(at, Uint8Array.of(word >>> 24, (word >>> 16) & 0xff, (word >>> 8) & 0xff, word & 0xff));
+    const fill = () => { installLinked(program, ELSE_TEXT); runCall(program.labels.main, { regions: true }); runCall(program.labels.main, { regions: true }); };
+    fill();
+    rewrite();
+    core.invalidate(at, 4);
+    assert.deepEqual(runCall(program.labels.main, { regions: true }).state, reference().state, "after an invalidation");
+    fill();
+    rewrite();
+    core.module._DolphinWeb_AotClearCacheForTest();
+    assert.deepEqual(runCall(program.labels.main, { regions: true }).state, reference().state, "after a cache clear");
+    fill();
+    core.module._DolphinWeb_AotForgetRegionsForTest();
+    const forgotten = runCall(program.labels.main, { regions: true });
+    assert.equal(forgotten.ran, 0, "no region runs once all are forgotten");
+    assert.deepEqual(forgotten.state, reference().state);
+    fill();
+    try {
+      core.setRegionChaining(false);
+      const { result, asked } = askedDuring(() => runCall(program.labels.main, { regions: true }));
+      assert.deepEqual(result.state, reference().state, "chaining off");
+      assert.ok(result.ran > 20, `every exit goes back to the dispatcher (${result.ran} region runs)`);
+      assert.ok(asked > 20, `and asks the core first, which refuses (${asked})`);
+    } finally {
+      core.setRegionChaining(true);
+    }
+  });
+});
+
+test("links: slots released by dropped regions and reused by others are never entered through a link", { skip: linkSkip }, () => {
+  withMask(PRODUCTION_DISABLE_MASK | CHAIN_CACHE | FRAGMENTS, () => {
+    const other = elseProgram(30);
+    installLinked(CALLS, CALL_TEXT);
+    const callsReference = runCall(CALLS.labels.main, { regions: false });
+    runCall(CALLS.labels.main, { regions: true }); // fills the links with CALLS's slots
+    core.module._DolphinWeb_AotForgetRegionsForTest(); // frees those slots
+    installLinked(other, ELSE_TEXT); // the other program's fragments reuse them
+    const calls = runCall(CALLS.labels.main, { regions: true });
+    assert.equal(calls.ran, 0, "no region left for CALLS");
+    assert.deepEqual(calls.state, callsReference.state, "CALLS never enters the other program's fragments");
+    const reference = runCall(other.labels.main, { regions: false });
+    assert.deepEqual(runCall(other.labels.main, { regions: true }).state, reference.state);
+  });
+});
+
+test("links are on by default with the chaining cache; ?regionlinks=0 turns them off", () => {
+  const host = readFileSync(new URL("../src/core-host.js", import.meta.url), "utf8");
+  assert.match(host, /regionlinks: {5}1 << 19,/);
+  assert.match(host, /if \(params\.get\("regionlinks"\) !== "0"\) \{\r?\n\s*mask \|= CACHED_INTERPRETER_DISABLE_BITS\.regionlinks;/);
+  assert.match(host, /mask &= ~CACHED_INTERPRETER_DISABLE_BITS\.regionlinks;/, "an enable bit: ?disable= cannot set it");
+  const worker = readFileSync(new URL("../src/upstream-discio-worker.js", import.meta.url), "utf8");
+  assert.match(worker, /const linked = \(codegenMask & \(1 << 18\)\) !== 0 && \(codegenMask & \(1 << 19\)\) !== 0;/);
+  assert.match(worker, /link: linked \? core\.assemble\.link : null/);
+});
+
 test("0187 and 0189 are on by default; ?regionchaincache=0 and ?regionfragments=0 turn each off", () => {
   const host = readFileSync(new URL("../src/core-host.js", import.meta.url), "utf8");
   assert.match(host, /regionfragments: 1 << 16,/);
@@ -2536,4 +2682,267 @@ test("0189 off: modules carry no entry -> fragment section", () => {
   const has = (bytes) => Buffer.from(bytes).includes(Buffer.from("region-entry-fragments"));
   assert.equal(has(off.bytes), false);
   assert.equal(has(on.bytes), true);
+});
+
+test("inner entries: a run entered at each instruction is held whole from every entry, and runs like the interpreter", { skip: contSkip }, async () => {
+  const run = assemble(LONG, [
+    "save29", stw(29, 11, -12),
+    "save30", stw(30, 11, -8),
+    "save31", stw(31, 11, -4), asm.blr()
+  ]);
+  const ranges = loadWords(LONG, run.words);
+  const options = { mask: PRODUCTION_DISABLE_MASK, maxBlocks: 64, names: coreAssembleOptions(core.module)?.helperNames };
+  const r = await translateWithContinuations(core.module, { entry: LONG, ranges, hash: null, extraEntries: [run.labels.save30, run.labels.save31] }, options);
+  const fragments = [r.fragment, ...(r.continuations ?? [])];
+  assert.deepEqual(fragments.map((f) => f.entries), [[run.labels.save29], [run.labels.save30], [run.labels.save31]], "one block per entry");
+  for (const f of fragments) assert.deepEqual(f.relocs.filter((x) => x.kind === "jump" || x.kind === "call"), [], "no hop to the next entry");
+  core.module._DolphinWeb_AotForgetRegionsForTest?.();
+  const { bytes: mod, entries } = assembleRegion(claimEntries(fragments), { helpers: HELPER_SIGNATURES, pcOffset: core.pcOffset, memoryPages: core.memoryPages });
+  core.setRegionsEnabled(true);
+  core.queueRegion(mod, entries.map(([pc]) => pc), [{ ranges, hash: null }]);
+  core.serviceRegions();
+  for (const entry of [run.labels.save29, run.labels.save30, run.labels.save31]) {
+    const reference = runCall(entry, { regions: false });
+    const got = runCall(entry, { regions: true });
+    assert.deepEqual(got.state, reference.state, entry.toString(16));
+    assert.deepEqual([got.ran, got.interpreted], [1, 0], `${entry.toString(16)}: one region run to the return`);
+  }
+});
+
+const computedCallSkip = callSkip || (core?.has("DolphinWeb_AotKeyParts") && keyVersion() < 39 && "core before computed calls (compiler version < 39)");
+test("a bctrl is a guest call: its callee returns to it, in one module, across modules and through links, like the interpreter", { skip: computedCallSkip }, () => {
+  const program = elseProgram(30); // main calls G 30 times, G calls H through bctrl
+  const stats = () => Array.from(new Uint32Array(core.module.HEAPU8.buffer, core.module._DolphinWeb_RegionCallStats(-1), 6));
+  withMask(PRODUCTION_DISABLE_MASK | CHAIN_CACHE | FRAGMENTS, () => {
+    for (const [what, install] of [
+      ["one module", () => installCalls(100, program, ELSE_TEXT)],
+      ["a module per function", () => installCalls(1, program, ELSE_TEXT)],
+      ["a module per function, links", () => installLinked(program, ELSE_TEXT)]
+    ]) {
+      install();
+      const reference = runCall(program.labels.main, { regions: false });
+      runCall(program.labels.main, { regions: true }); // fills the links, if the core has them
+      core.module._DolphinWeb_RegionCallStats(1);
+      const got = runCall(program.labels.main, { regions: true });
+      const [calls, , elsewhere, passedUp] = stats();
+      core.module._DolphinWeb_RegionCallStats(0);
+      assert.deepEqual(got.state, reference.state, what);
+      assert.equal(got.downcount, reference.downcount, what);
+      assert.ok(calls >= 60, `${what}: ${calls} wasm calls, the 30 through bctrl among them`);
+      assert.equal(elsewhere, 0, `${what}: every return is to its call's continuation`);
+      assert.equal(passedUp, 0, `${what}: none unwinds to the CPU loop`);
+      assert.equal(got.ran, 1, `${what}: one region run for the whole program`);
+    }
+    installLinked(program, ELSE_TEXT);
+    for (const budget of [1, 9, 33, 150, 401]) {
+      core.reset(seedGprs(program.labels.main), program.labels.main, STOP, budget);
+      while (core.downcount() > 0 && core.pc() !== STOP) if (!core.dispatchRegion()) assert.equal(core.interpretOne(), 0);
+      assert.equal(core.module._DolphinWeb_RegionCallDepthForTest(-1), 0, `budget ${budget}: no call left counted`);
+      const stopped = { state: core.state(), downcount: core.downcount() };
+      core.reset(seedGprs(program.labels.main), program.labels.main, STOP, budget);
+      for (let n = 0; n < 1000000 && core.downcount() > stopped.downcount; n++) assert.equal(core.interpretOne(), 0);
+      assert.equal(core.downcount(), stopped.downcount, `budget ${budget}`);
+      assert.deepEqual(core.state(), stopped.state, `budget ${budget}`);
+    }
+  });
+});
+
+const DIRECT_BRANCHES = 1 << 23, VERIFY_KEPT_GPRS = 1 << 0;
+const BRANCH_TEXT = 0x8001e100;
+const BRANCHES = assemble(BRANCH_TEXT, [
+  "main", asm.lis(5, DATA >>> 16), asm.ori(5, 5, DATA & 0xffff), asm.li(3, 0), asm.li(4, 0), asm.li(6, 0), asm.li(7, 0),
+  "single", asm.addi(3, 3, 1), lwz(9, 5, 8), add(4, 4, 9), stw(4, 5, 12), asm.cmplwi(3, 12), (pc, l) => bltFrame(pc, l.single),
+  "outer", asm.addi(7, 7, 1), asm.cmplwi(7, 4), (pc, l) => bltFrame(pc, l.low),
+  asm.addi(6, 6, 3), (pc, l) => asm.b(pc, l.join),
+  "low", asm.addi(6, 6, 5),
+  "join", asm.cmplwi(7, 9), (pc, l) => bltFrame(pc, l.outer),
+  asm.li(10, 17), asm.mtctr(10),
+  "count", add(6, 6, 7), (pc, l) => asm.bc(16, 0, pc, l.count), // bdnz
+  asm.li(11, 0),
+  "around", asm.addi(11, 11, 1), asm.li(12, 0),
+  "within", asm.addi(12, 12, 1), asm.cmplwi(12, 2), (pc, l) => bltFrame(pc, l.skip),
+  add(6, 6, 12),
+  "skip", asm.cmplwi(12, 5), (pc, l) => bltFrame(pc, l.within),
+  asm.cmplwi(11, 3), (pc, l) => bltFrame(pc, l.around),
+  asm.blr()
+]);
+const branchSkip = chainSkip || (core?.has("DolphinWeb_AotKeyParts") && keyVersion() < 43 && "core before direct branches (compiler version < 43)");
+test("direct branches: loops of one block and of several, and a forward branch, end like the interpreter at the end and at every budget", { skip: branchSkip }, () => {
+  const dol = buildDol({ textAddr: BRANCH_TEXT, text: BRANCHES.words, entry: BRANCHES.labels.main });
+  const { image, entryPoint } = imageFromDol(dol);
+  const plan = planDol({ image, entryPoint, gameId: "TEST01", dolBytes: dol, options: { gapFill: false } });
+  const data = new DataView(new ArrayBuffer(16));
+  data.setUint32(8, 7);
+  const start = () => { core.load(DATA, new Uint8Array(data.buffer)); return seedGprs(BRANCHES.labels.main); };
+  const codes = [];
+  // The third mask traps if a GPR local handed to a block differs from the state.
+  for (const mask of [PRODUCTION_DISABLE_MASK & ~DIRECT_BRANCHES, PRODUCTION_DISABLE_MASK | DIRECT_BRANCHES, PRODUCTION_DISABLE_MASK | DIRECT_BRANCHES | VERIFY_KEPT_GPRS]) {
+    for (const s of image.segments) core.load(s.start, s.bytes);
+    core.invalidate(BRANCH_TEXT, 4 * BRANCHES.words.length);
+    core.module._DolphinWeb_AotForgetRegionsForTest?.();
+    core.setRegionsEnabled(true);
+    core.setRegionChaining(true);
+    codes.push(regionGroups(plan, 100).flat().flatMap(functionFragments(core, { mask })).map((f) => Buffer.from(f.code).toString("hex")).join());
+    queueAll(plan, 100, true, mask);
+    serviceAll();
+    start();
+    const reference = runCall(BRANCHES.labels.main, { regions: false });
+    start();
+    const got = runCall(BRANCHES.labels.main, { regions: true });
+    assert.deepEqual(got.state, reference.state);
+    assert.equal(got.downcount, reference.downcount);
+    assert.equal(got.interpreted, 0, "no op left the region");
+    for (let budget = 1; budget <= 420; budget += budget < 90 ? 1 : 5) {
+      core.reset(start(), BRANCHES.labels.main, STOP, budget);
+      while (core.downcount() > 0 && core.pc() !== STOP) if (!core.dispatchRegion()) assert.equal(core.interpretOne(), 0);
+      const stopped = { state: core.state(), downcount: core.downcount(), pc: core.pc() };
+      core.reset(start(), BRANCHES.labels.main, STOP, budget);
+      for (let n = 0; n < 100000 && core.downcount() > stopped.downcount; n++) assert.equal(core.interpretOne(), 0);
+      assert.equal(core.downcount(), stopped.downcount, `budget ${budget}`);
+      assert.equal(core.pc(), stopped.pc, `budget ${budget}: pc`);
+      assert.deepEqual(core.state(), stopped.state, `budget ${budget}`);
+    }
+  }
+  assert.notEqual(codes[0], codes[1], "the bit changes the code");
+  assert.notEqual(codes[1], codes[2], "the debug bit adds its checks");
+  core.invalidate(BRANCH_TEXT, 4 * BRANCHES.words.length);
+  core.module._DolphinWeb_AotForgetRegionsForTest?.();
+});
+
+test("direct branches are on by default; ?regionbranches=0 turns them off", () => {
+  const host = readFileSync(new URL("../src/core-host.js", import.meta.url), "utf8");
+  assert.match(host, /regionbranches: {2}1 << 23,/);
+  assert.match(host, /if \(params\.get\("regionbranches"\) !== "0"\) \{\r?\n\s*mask \|= CACHED_INTERPRETER_DISABLE_BITS\.regionbranches;/);
+  assert.match(host, /mask &= ~CACHED_INTERPRETER_DISABLE_BITS\.regionbranches;/, "an enable bit: ?disable= cannot set it");
+  assert.notEqual(PRODUCTION_DISABLE_MASK & DIRECT_BRANCHES, 0, "the tests run the product's mask");
+});
+
+// The test stays under 32 bytes: there is no GPU here to take the burst.
+const PIPE_TEXT = 0x8001f100;
+const st = (opcd) => (s, a, off) => ((opcd << 26) | (s << 21) | (a << 16) | (off & 0xffff)) >>> 0;
+const stX = (xo) => (s, a, b) => ((31 << 26) | (s << 21) | (a << 16) | (b << 11) | (xo << 1)) >>> 0;
+const PIPE = assemble(PIPE_TEXT, [
+  "main", asm.lis(9, 0xcc00), asm.ori(9, 9, 0x8000), asm.li(10, 0), asm.lis(11, 0xcc00), asm.ori(11, 11, 0x8000),
+  asm.li(3, 0x61), st(38)(3, 9, 0), // stb
+  asm.lis(4, 0x1234), asm.ori(4, 4, 0x5678), st(36)(4, 9, 0), // stw
+  asm.li(5, 0x0abc), st(44)(5, 9, 0), // sth
+  stX(151)(4, 9, 10), stX(215)(3, 9, 10), stX(407)(5, 9, 10), // stwx, stbx, sthx
+  st(37)(4, 11, 0), // stwu
+  asm.blr()
+]);
+const pipeSkip = skip || (typeof core?.module._DolphinWeb_AotTestGatherPipe !== "function" && "core without the test gather pipe (compiler version 49)");
+test("integer stores to the gather pipe leave the interpreter's bytes in it (49)", { skip: pipeSkip }, () => {
+  const dol = buildDol({ textAddr: PIPE_TEXT, text: PIPE.words, entry: PIPE.labels.main });
+  const { image, entryPoint } = imageFromDol(dol);
+  const plan = planDol({ image, entryPoint, gameId: "TEST01", dolBytes: dol, options: { gapFill: false } });
+  for (const s of image.segments) core.load(s.start, s.bytes);
+  core.invalidate(PIPE_TEXT, 4 * PIPE.words.length);
+  core.module._DolphinWeb_AotForgetRegionsForTest?.();
+  const pipe = () => {
+    const at = core.module._DolphinWeb_AotTestGatherPipe(0) >>> 0;
+    const [base, count] = new Uint32Array(core.module.HEAPU8.buffer, at, 2);
+    return Array.from(core.module.HEAPU8.subarray(base, base + count));
+  };
+  core.module._DolphinWeb_AotTestGatherPipe(1);
+  const reference = runCall(PIPE.labels.main, { regions: false });
+  const expected = pipe();
+  assert.deepEqual(expected, [0x61, 0x12, 0x34, 0x56, 0x78, 0x0a, 0xbc, 0x12, 0x34, 0x56, 0x78, 0x61, 0x0a, 0xbc, 0x12, 0x34, 0x56, 0x78], "the interpreter's pipe");
+  core.setRegionsEnabled(true);
+  queueAll(plan);
+  serviceAll();
+  core.module._DolphinWeb_AotTestGatherPipe(1);
+  const got = runCall(PIPE.labels.main, { regions: true });
+  assert.equal(got.interpreted, 0, "the region ran it all");
+  assert.deepEqual(pipe(), expected);
+  assert.deepEqual(got.state, reference.state);
+  assert.equal(got.downcount, reference.downcount);
+});
+
+// A dcbf flush loop runs as one helper call for all its passes but the last.
+const SYS_TEXT = 0x80020100;
+const dcbx = (xo) => (b) => ((31 << 26) | (b << 11) | (xo << 1)) >>> 0;
+const addicDot = (d, a, imm) => ((13 << 26) | (d << 21) | (a << 16) | (imm & 0xffff)) >>> 0;
+const mftb = (d, tbr) => ((31 << 26) | (d << 21) | ((tbr & 31) << 16) | ((tbr >> 5) << 11) | (371 << 1)) >>> 0;
+const SYS = assemble(SYS_TEXT, [
+  "main", asm.lis(3, 0x8040), asm.li(4, 10), asm.mtctr(4),
+  "flush", dcbx(86)(3), asm.addi(3, 3, 32), (pc, l) => asm.bc(16, 0, pc, l.flush),
+  asm.lis(5, 0x8041), asm.li(6, 320),
+  "store", dcbx(54)(5), asm.addi(5, 5, 32), addicDot(6, 6, -32), (pc, l) => asm.bc(12, 1, pc, l.store),
+  asm.lis(7, 0x8042), dcbx(470)(7),
+  mftb(8, 268), mftb(9, 269),
+  asm.blr()
+]);
+const sysSkip = skip || (keyVersion() < 50 && "core before compiler version 50");
+test("regions run mftb and the dcbx flush loops like the interpreter (50)", { skip: sysSkip }, () => {
+  const dol = buildDol({ textAddr: SYS_TEXT, text: SYS.words, entry: SYS.labels.main });
+  const { image, entryPoint } = imageFromDol(dol);
+  const plan = planDol({ image, entryPoint, gameId: "TEST01", dolBytes: dol, options: { gapFill: false } });
+  for (const s of image.segments) core.load(s.start, s.bytes);
+  core.invalidate(SYS_TEXT, 4 * SYS.words.length);
+  core.module._DolphinWeb_AotForgetRegionsForTest?.();
+  const reference = runCall(SYS.labels.main, { regions: false });
+  core.setRegionsEnabled(true);
+  queueAll(plan);
+  serviceAll();
+  const got = runCall(SYS.labels.main, { regions: true });
+  assert.equal(got.interpreted, 0, "the region ran it all");
+  assert.equal(got.ran, 1, "one dispatch");
+  // TBL can be off by one block's cycles: the downcount is written back only at the helper call.
+  const withoutTime = (state) => state.map((v, i) => (i === 8 || i === 9 ? 0 : v));
+  assert.deepEqual(withoutTime(got.state), withoutTime(reference.state));
+  assert.equal(got.state[9], reference.state[9], "TBU");
+  assert.ok(Math.abs(got.state[8] - reference.state[8]) < 64, `TBL ${got.state[8]} against ${reference.state[8]}`);
+  assert.equal(got.downcount, reference.downcount);
+  assert.equal(got.state[3] >>> 0, 0x80400000 + 320, "r3 past the ten lines");
+  assert.equal(got.state[6], 0, "the counted loop ran down to 0");
+});
+
+// A handler too long for the helper stops the region inside it; the CPU loop runs the rest.
+const SC_TEXT = 0x80021100;
+const mfsprAt = (d, spr) => ((31 << 26) | (d << 21) | ((spr & 31) << 16) | ((spr >> 5) << 11) | (339 << 1)) >>> 0;
+const mtsprAt = (spr, s) => ((31 << 26) | (s << 21) | ((spr & 31) << 16) | ((spr >> 5) << 11) | (467 << 1)) >>> 0;
+const ISYNC_OP = 0x4c00012c, SYNC_OP = 0x7c0004ac, RFI_OP = 0x4c000064, SC_OP = 0x44000002, NOP = 0x60000000;
+const HID0 = 1008;
+const OS_HANDLER = [mfsprAt(9, HID0), asm.ori(10, 9, 8), mtsprAt(HID0, 10), ISYNC_OP, SYNC_OP, mtsprAt(HID0, 9), RFI_OP];
+const SC_PROGRAM = assemble(SC_TEXT, [
+  "main", asm.li(9, 0), asm.li(10, 0), asm.li(3, 5), SC_OP, asm.addi(3, 3, 1), SC_OP, asm.addi(3, 3, 2), asm.blr()
+]);
+const scSkip = skip || (keyVersion() < 51 && "core before compiler version 51");
+test("regions run sc and its handler in place, like the interpreter (51)", { skip: scSkip }, () => {
+  // interpretOne returns 1 while the handler runs with address translation off; not a failure.
+  const runCall = (entry, { regions }) => {
+    core.reset(seedGprs(entry), entry, STOP, 400000);
+    let ran = 0, interpreted = 0;
+    for (let n = 0; n < 100000 && core.pc() !== STOP; n++) {
+      if (regions && core.dispatchRegion()) { ran += 1; continue; }
+      core.interpretOne();
+      interpreted += 1;
+    }
+    assert.equal(core.pc(), STOP);
+    return { state: core.state(), downcount: core.downcount(), ran, interpreted };
+  };
+  const words = (list) => Uint8Array.from(list.flatMap((w) => [w >>> 24, (w >>> 16) & 0xff, (w >>> 8) & 0xff, w & 0xff]));
+  for (const [name, handler, inPlace] of [["the OS's handler", OS_HANDLER, true], ["a long handler", [...Array(20).fill(NOP), RFI_OP], false]]) {
+    core.load(0x80000c00, words(handler));
+    const dol = buildDol({ textAddr: SC_TEXT, text: SC_PROGRAM.words, entry: SC_PROGRAM.labels.main });
+    const { image, entryPoint } = imageFromDol(dol);
+    const plan = planDol({ image, entryPoint, gameId: "TEST01", dolBytes: dol, options: { gapFill: false } });
+    for (const s of image.segments) core.load(s.start, s.bytes);
+    core.invalidate(SC_TEXT, 4 * SC_PROGRAM.words.length);
+    core.module._DolphinWeb_AotForgetRegionsForTest?.();
+    const reference = runCall(SC_PROGRAM.labels.main, { regions: false });
+    assert.equal(reference.state[3], 8, `${name}: the interpreter went through both sc`);
+    core.setRegionsEnabled(true);
+    queueAll(plan);
+    serviceAll();
+    const got = runCall(SC_PROGRAM.labels.main, { regions: true });
+    assert.deepEqual(got.state, reference.state, name);
+    assert.equal(got.downcount, reference.downcount, `${name}: the handler's cycles`);
+    if (inPlace) {
+      assert.equal(got.interpreted, 0, `${name}: nothing left to the interpreter`);
+      assert.equal(got.ran, 1, `${name}: one dispatch`);
+    } else {
+      assert.ok(got.interpreted > 0, `${name}: the region stopped in the handler`);
+    }
+  }
 });

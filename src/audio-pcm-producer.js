@@ -50,6 +50,10 @@ export const RING_LOW_MS = 20;
 export const RING_LOW_MIN_MS = 2;
 export const RING_LOW_MAX_MS = 40;
 export const RATE_SLEW_PPM = 100;
+// Ring fill under which the consumer stretches; at the slowest ratio it still covers the read-ahead.
+export const STRETCH_FLOOR_FRAMES = 2880;
+// The mixer only fills gaps when the ring is nearly empty.
+export const STRETCH_RING_LOW_MS = 4;
 // the per-pull log (traceStart({ pulls: true })): one array per pull
 export const PULL_FIELDS = Object.freeze(["t", "gapMs", "fill", "target", "dmaMs", "streamingMs", "maxFrames", "minFrames", "requested", "mixed", "fills", "skips"]);
 export const PULL_LOG_MAX = 40000;
@@ -87,7 +91,7 @@ export class AudioPcmProducer {
   // targetFrames: the ring's fill the producer keeps (the AudioWorklet
   // path's latency, before the mixer's own queue); 120 ms by default, the
   // page passes ?audiolead. Playback starts at half of it (at most 50 ms).
-  install(sab, { muted = true, targetFrames = AUDIO_PCM_TARGET_FRAMES, rateControl = false, rateMaxPpm = AUDIO_PCM_MAX_RATE_PPM, ringLowMs = null } = {}) {
+  install(sab, { muted = true, targetFrames = AUDIO_PCM_TARGET_FRAMES, rateControl = false, rateMaxPpm = AUDIO_PCM_MAX_RATE_PPM, ringLowMs = null, stretch = false } = {}) {
     this.requestedTransport = "worklet";
     try {
       const ring = validateAudioPcmRing(openAudioPcmRing(sab));
@@ -106,6 +110,9 @@ export class AudioPcmProducer {
       this.calmSince = 0;
       this.underrunsSeen = 0;
       this.rateControl = Boolean(rateControl);
+      this.stretch = this.rateControl && Boolean(stretch);
+      if (this.stretch) this.floorFrames = Math.max(this.floorFrames, STRETCH_FLOOR_FRAMES);
+      Atomics.store(ring.header, AUDIO_PCM_HEADER.STRETCH_FLOOR_FRAMES, this.stretch ? this.floorFrames : 0);
       this.rateMaxPpm = Math.max(0, Math.min(AUDIO_PCM_RATE_CEILING_PPM, Math.round(Number(rateMaxPpm) || AUDIO_PCM_MAX_RATE_PPM)));
       // ?audioringlow: null keeps RING_LOW_MS and the refill to the target
       const low = Number(ringLowMs);
@@ -295,15 +302,16 @@ export class AudioPcmProducer {
     if (!this.rateControl) return null;
     const q = this.mixerQueues(core);
     if (!q) return null;
+    const uncappedBelowMs = this.stretch ? STRETCH_RING_LOW_MS : this.ringLowMs ?? RING_LOW_MS;
     return {
       // never more than the shorter FIFO holds while the ring has slack (a
       // pull drains both at the same rate: more empties it into a gap fill).
       // This cap comes first: when the FIFOs drift far apart (more than about
       // AudioBufferSize less MIXER_HIGH_MS), the longer can still overflow,
       // a skip in the one ahead rather than a loop in the one behind.
-      maxFrames: fill >= (this.ringLowMs ?? RING_LOW_MS) * 48 ? Math.max(0, Math.floor((q.lo - MIXER_GRANULE_MS) * 48))
+      maxFrames: fill >= uncappedBelowMs * 48 ? Math.max(0, Math.floor((q.lo - MIXER_GRANULE_MS) * 48))
         // under ?audioringlow: the uncapped pull refills the ring to that level, plus what the cap allows
-        : this.ringLowMs != null ? Math.max(0, Math.round(this.ringLowMs * 48 - fill)) + Math.max(0, Math.floor((q.lo - MIXER_GRANULE_MS) * 48))
+        : this.ringLowMs != null && !this.stretch ? Math.max(0, Math.round(this.ringLowMs * 48 - fill)) + Math.max(0, Math.floor((q.lo - MIXER_GRANULE_MS) * 48))
         : Infinity,
       // the longer back down once over MIXER_HIGH_MS (it overflows first)
       minFrames: q.hi > MIXER_HIGH_MS ? Math.round((q.hi - MIXER_LOW_MS) * 48) : 0,
@@ -389,6 +397,7 @@ export class AudioPcmProducer {
       rateControl: Boolean(this.rateControl),
       ratePpm: this.ratePpm ?? 0,
       rateMaxPpm: this.rateMaxPpm ?? null,
+      stretch: Boolean(this.stretch),
       ringLowMs: this.ringLowMs ?? RING_LOW_MS,
       workletRing: this.ring ? snapshotAudioPcmRing(this.ring) : null,
     };

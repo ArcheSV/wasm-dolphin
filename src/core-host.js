@@ -3,6 +3,7 @@ import { aotCompilerRequested, jitOffThreadRequested } from "./aot-compiler-work
 import { aotAssemblerRequested } from "./aot-assembler-worker.js";
 import { aotSamplePeriodRequested } from "./aot-hot-sampler.js";
 import { wasmEngine } from "./wasm-engine.js";
+import { requestedAudioRate } from "./audio.js";
 import { anisotropyToCore, clampInternalResolution, internalResolutionCeiling, requestedEnhancements } from "./wgpu-enhancements.js";
 import { displayFilterFits, normalizeDisplayFilter, requestedDisplayFilter } from "./wgpu-display-filter.js";
 import { parseCustomRtc } from "./custom-rtc.js";
@@ -70,7 +71,7 @@ import {
 } from "./input-latency-telemetry.js";
 import { requestedInputPhotonMarkerConfig } from "./input-visual-marker.js";
 import { requestedWgpuVisualCadence } from "./wgpu-visual-cadence.js";
-import { requestedWgpuPipelinePrewarm } from "./wgpu-pipeline-prewarm.js";
+import { requestedWgpuAsyncPipelines, requestedWgpuPipelinePrewarm } from "./wgpu-pipeline-prewarm.js";
 import { requestedWgpuSparseUbo } from "./wgpu-sparse-ubo-copy-forward.js";
 import { captureSessionAfterDeviceLoss, requestedWgpuSessionRecover } from "./wgpu-session-recovery.js";
 import { wgpuAdapterProblem } from "./wgpu-adapter-check.js";
@@ -91,8 +92,10 @@ const SAFE_JIT_WARMUP_FRAMES = 5000;
 const DEFAULT_JIT_WARMUP_FRAMES = 60;
 
 export class EmulatorHost {
-  constructor({ canvas, onFrame = () => {}, onStatus = () => {}, onMode = () => {}, onGpuDeviceLost = () => {}, onGpuRecovering = () => {} }) {
+  constructor({ canvas, onFrame = () => {}, onStatus = () => {}, onMode = () => {}, onGpuDeviceLost = () => {}, onGpuRecovering = () => {}, onHostRequest = () => {} }) {
+    this.onHostRequest = onHostRequest;
     this.canvas = canvas;
+    this.wiiRemoteSideways = false;
     this.onFrame = onFrame;
     this.onStatus = onStatus;
     this.onMode = onMode;
@@ -126,8 +129,8 @@ export class EmulatorHost {
     this.ppcWasmJitWarmupFrames = requestedPpcWasmJitWarmupFrames(this.videoBackend);
     this.ppcProfile = requestedPpcProfile();
     this.gpuSpinMicros = requestedGpuSpinMicros();
-    this.cpuOverclock = requestedCpuOverclock();
-    this.emulationSpeed = requestedEmulationSpeed();
+    this.cpuOverclock = requestedCpuOverclock(window.location.search);
+    this.emulationSpeed = requestedEmulationSpeed(window.location.search);
     this.audioBufferMs = requestedAudioBufferMs();
     this.presentationScale = requestedPresentationScale();
     this.presentationQueueSize = requestedPresentationQueueSize();
@@ -169,6 +172,8 @@ export class EmulatorHost {
     this.efbCopyRam = new URLSearchParams(window.location.search).get("efbcopyram") === "1";
     // EFB copies to RAM not deferred (Dolphin's DeferEFBCopies=False).
     this.efbNoDefer = new URLSearchParams(window.location.search).get("efbdefer") === "0";
+    // Harness: "software" uses Dolphin's generic loader; "compare" checks it against the default.
+    this.vertexLoader = new URLSearchParams(window.location.search).get("vertexloader") ?? "";
     // Harness: optional WebGPU features withheld from the device, comma-separated
     // (e.g. Safari 26 has no dual-source-blending). Empty for the app.
     this.wgpuMask = new URLSearchParams(window.location.search).get("wgpumask") ?? "";
@@ -305,6 +310,7 @@ export class EmulatorHost {
       hardwareVideo: this.videoBackend === "WebGPU-Real"
     });
     this.wgpuPipelinePrewarm = requestedWgpuPipelinePrewarm(window.location.search);
+    this.wgpuAsyncPipelines = requestedWgpuAsyncPipelines(window.location.search);
     this.gpuCompletionDiagnostics = requestedGpuCompletionDiagnostics(window.location.search);
     this.wgpuDirtyRangeProjection = requestedWgpuDirtyRangeProjection(window.location.search);
     this.wgpuPassPackageProjection = requestedWgpuPassPackageProjection(
@@ -494,6 +500,7 @@ export class EmulatorHost {
             coreUrl: this.upstreamCoreBuild.coreUrl,
             expectedCoreSha256: this.upstreamCoreBuild.sha256,
             onStatus,
+            onHostRequest: (request) => this.onHostRequest(request),
             // For OGL with oglproxy=worker, skip transferControlToOffscreen
             // entirely. The worker creates a standalone OffscreenCanvas for
             // its GL context and posts ImageBitmaps back per frame; main
@@ -575,6 +582,7 @@ export class EmulatorHost {
             fifoLog: this.fifoLog,
             efbCopyRam: this.efbCopyRam,
             efbNoDefer: this.efbNoDefer,
+            vertexLoader: this.vertexLoader,
             wgpuMask: this.wgpuMask,
             wgpuFallback: this.wgpuFallback,
             dstAlphaTwoPass: this.dstAlphaTwoPass,
@@ -634,6 +642,7 @@ export class EmulatorHost {
             wgpuVisualCadence: this.wgpuVisualCadence,
             wgpuSessionRecover: this.wgpuSessionRecover,
             wgpuPipelinePrewarm: this.wgpuPipelinePrewarm,
+            wgpuAsyncPipelines: this.wgpuAsyncPipelines,
             gpuCompletionDiagnostics: this.gpuCompletionDiagnostics,
             wgpuDirtyRangeProjection: this.wgpuDirtyRangeProjection,
             wgpuPassPackageProjection: this.wgpuPassPackageProjection,
@@ -722,6 +731,23 @@ export class EmulatorHost {
   // and warmup, pacing), so they are recomputed rather than left at values
   // chosen for the previous one. Each requested* helper reads the URL first,
   // so an explicit user flag still wins; only the defaults follow the backend.
+  // Settings from the embedding page; the URL wins. clockSeconds: console clock, seconds since 1970.
+  applyBootOptions({ clockSeconds, aot } = {}) {
+    if (this.adapter?.loaded) return false;
+    const query = new URLSearchParams(window.location.search);
+    if (clockSeconds && !query.has("rtc")) this.customRtc = parseCustomRtc(String(Math.floor(clockSeconds)));
+    if (aot !== undefined && !query.has("aot")) this.aotFirstLaunch = aot === true;
+    if (this.adapter) {
+      this.adapter.customRtc = this.customRtc;
+      this.adapter.aotFirstLaunch = this.aotFirstLaunch;
+    }
+    return true;
+  }
+
+  readDiscFiles(file, paths) {
+    return this.adapter.readDiscFiles(file, paths);
+  }
+
   applyVideoBackend(backend) {
     if (!backend || backend === this.videoBackend) return false;
     if (this.adapter?.loaded) return false;
@@ -750,7 +776,7 @@ export class EmulatorHost {
     return true;
   }
 
-  async mountFile(file) {
+  async mountFile(file, wii = {}) {
     this.game = {
       name: file.name,
       size: file.size,
@@ -760,7 +786,7 @@ export class EmulatorHost {
     if (await this.adapterAvailable()) {
       try {
         await this.fallBackWithoutWgpuAdapter();
-        const mounted = await this.adapter.mountGame(file);
+        const mounted = await this.adapter.mountGame(file, wii);
         this.mode = "dolphin";
         this.game.name = mounted.title || file.name;
         this.game.gameId = mounted.gameId;
@@ -878,6 +904,21 @@ export class EmulatorHost {
   setPressedButtons(pressedButtons) {
     this.buttonMask = buttonMaskFromPressed(pressedButtons);
     this.adapter.setInputMask(this.buttonMask);
+  }
+
+  setWiiInput(changes) {
+    this.adapter.setWiiInput?.(changes);
+  }
+
+  setWiiNunchuk(attached) {
+    this.adapter.setWiiNunchuk?.(attached);
+  }
+
+  // Factors of the console's speed. Also kept for the next boot.
+  setSpeed({ emulationSpeed, cpuOverclock }) {
+    this.emulationSpeed = emulationSpeed;
+    this.cpuOverclock = cpuOverclock;
+    return this.adapter.setSpeed?.({ emulationSpeed, cpuOverclock }) ?? { applied: false, reason: "core-not-loaded" };
   }
 
   setInputState(inputState) {
@@ -1786,11 +1827,7 @@ export function parseGpuSpinMicros(raw) {
   console.warn(`?gpuspin=${JSON.stringify(raw)} ignored: expected -1 or an integer from 0 to ${MAX_GPU_SPIN_MICROS} (microseconds); using ${DEFAULT_GPU_SPIN_MICROS}`);
   return DEFAULT_GPU_SPIN_MICROS;
 }
-// The CachedInterpreter code space (patch 0138), in MiB. Its whole size is
-// dirtied at boot (Emscripten's mmap zeroes it). Under JSC (iOS) that memory
-// counts for jetsam and 32 MiB hold the working set (peak 4 to 9 MiB measured):
-// 32. Elsewhere (V8) a smaller space moved the later heap allocations and
-// cost up to 1 % (measured): 128, as before. ?codespace=<4..128> overrides.
+// CachedInterpreter code space, MiB. JSC counts it in the tab's memory cap; V8 runs slower with less.
 export const CODE_SPACE_MIB_JSC = 32;
 export const CODE_SPACE_MIB_DEFAULT = 128;
 export function requestedCodeSpaceMiB(search, engine) {
@@ -1802,8 +1839,8 @@ function requestedGpuSpinMicros() {
   return parseGpuSpinMicros(new URLSearchParams(window.location.search).get("gpuspin"));
 }
 
-function requestedCpuOverclock() {
-  const requested = Number.parseFloat(new URLSearchParams(window.location.search).get("oc") || "");
+export function requestedCpuOverclock(search) {
+  const requested = Number.parseFloat(new URLSearchParams(search).get("oc") || "");
   if (Number.isFinite(requested) && requested >= 0.01 && requested <= 5) {
     return requested;
   }
@@ -1818,21 +1855,23 @@ function requestedCpuOverclock() {
 // 80 ms: ?audiotransport=legacy, or a page without cross-origin isolation,
 // SharedArrayBuffer or AudioWorkletNode, which falls back to legacy anyway.
 // A fallback decided after the boot (worklet init or stall) keeps 40 ms.
+// With rate control the queue stays short, but a slow core catching up overflows 40 ms (skips).
 // A value in range overrides all of it.
 export const DEFAULT_WORKLET_AUDIO_BUFFER_MS = 40;
+export const RATE_CONTROL_AUDIO_BUFFER_MS = 80;
 export function workletPossibleBeforeBoot(g = globalThis) {
   return g.crossOriginIsolated === true && typeof g.SharedArrayBuffer === "function" && typeof g.AudioWorkletNode === "function";
 }
-export function requestedAudioBufferMs(search = window.location.search, g = globalThis) {
+export function requestedAudioBufferMs(search = window.location.search, g = globalThis, engine = wasmEngine()) {
   const params = new URLSearchParams(search);
   const n = Number.parseInt(params.get("audiobuffer") || "", 10);
   if (Number.isInteger(n) && n >= 16 && n <= 200) return n;
   if (params.get("audiotransport") === "legacy" || !workletPossibleBeforeBoot(g)) return 0;
-  return DEFAULT_WORKLET_AUDIO_BUFFER_MS;
+  return requestedAudioRate(search, engine) ? RATE_CONTROL_AUDIO_BUFFER_MS : DEFAULT_WORKLET_AUDIO_BUFFER_MS;
 }
 
-function requestedEmulationSpeed() {
-  const params = new URLSearchParams(window.location.search);
+export function requestedEmulationSpeed(search) {
+  const params = new URLSearchParams(search);
   const raw = params.get("speed");
   if (raw === "unlimited") {
     return 0;
@@ -2055,6 +2094,8 @@ const CACHED_INTERPRETER_DISABLE_BITS = {
   regionfragments: 1 << 16, // 0189 region chaining enters the fragment, not the module's dispatcher (ENABLE polarity; default-on; ?regionfragments=0 turns it off)
   regionchaincache: 1 << 18, // 0187 region chaining looks the next region up in one cache line (ENABLE polarity; default-on; ?regionchaincache=0 turns it off)
   regshape:        1 << 28, // 0184 x64 register shape: at most 4 GPRs per block in locals (ENABLE polarity; default-off; ?regshape=x64)
+  regionbranches:  1 << 23, // direct branches inside a region (?regionbranches=0 turns them off)
+  regionlinks:     1 << 19, // region modules follow the chaining cache themselves (?regionlinks=0 turns it off). Read by the assembler, not by the core
   // Aliases the plan / TL;DR uses interchangeably:
   fastmem:       1 << 7, // legacy synonym for fastsystem (load/store-ish helpers)
   all:           0x47ffff8
@@ -2104,6 +2145,8 @@ function requestedCachedInterpreterDisableMask() {
     // ?regshape=x64 do.
     mask &= ~(CACHED_INTERPRETER_DISABLE_BITS.regionmtmsr | CACHED_INTERPRETER_DISABLE_BITS.regshape |
       CACHED_INTERPRETER_DISABLE_BITS.regionchaincache | CACHED_INTERPRETER_DISABLE_BITS.regionfragments);
+    mask &= ~CACHED_INTERPRETER_DISABLE_BITS.regionlinks; // an ENABLE bit too
+    mask &= ~CACHED_INTERPRETER_DISABLE_BITS.regionbranches; // likewise
   }
   // §28bt block re-dispatch: DEFAULT-ON. Rigorously verified +11% warm
   // (4-run non-overlapping same-binary A/B, correctness-clean on battle);
@@ -2169,6 +2212,14 @@ function requestedCachedInterpreterDisableMask() {
   }
   if (params.get("regionchaincache") !== "0") {
     mask |= CACHED_INTERPRETER_DISABLE_BITS.regionchaincache;
+  }
+  // A jump out of a module reads the chaining cache in wasm instead of calling the core.
+  if (params.get("regionlinks") !== "0") {
+    mask |= CACHED_INTERPRETER_DISABLE_BITS.regionlinks;
+  }
+  // Branches go straight to the next block with GPRs still in locals; guest loops become wasm loops.
+  if (params.get("regionbranches") !== "0") {
+    mask |= CACHED_INTERPRETER_DISABLE_BITS.regionbranches;
   }
   // 0184: the x64 register shape, default-off until the CI bench and a real
   // PC decide (?regshape=x64; automatic detection comes after).

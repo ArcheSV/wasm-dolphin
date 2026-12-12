@@ -20,12 +20,17 @@ const pipelineFunction = between("function resolvePipeline(", "// Day-28: build 
 const VS = "@vertex fn main() -> @builtin(position) vec4f { return vec4f(); }";
 const FS = "@fragment fn main() -> @location(0) vec4f { return vec4f(1); }";
 
-function harness({ scopeError = null } = {}) {
+function harness({ scopeError = null, asyncPipelines = true } = {}) {
   const created = [];
+  // Background compiles wait here until the test resolves them.
+  const pending = [];
   const device = {
     createBindGroupLayout: (d) => ({ d }), createPipelineLayout: (d) => ({ d }),
     createTexture: (d) => ({ ...d, createView: () => ({}) }), createSampler: (d) => ({ d }), createBuffer: (d) => ({ d }),
     createRenderPipeline(d) { const p = { d }; created.push(p); return p; },
+    createRenderPipelineAsync(d) {
+      return new Promise((resolve, reject) => pending.push({ d, resolve: () => resolve({ d, background: true }), reject }));
+    },
     pushErrorScope() {}, async popErrorScope() { return scopeError; }
   };
   const objects = { shaders: new Map(), pipeTpl: new Map(), pipeVar: new Map() };
@@ -35,21 +40,25 @@ function harness({ scopeError = null } = {}) {
   const prewarm = new PipelinePrewarm({ setTimer: () => 1, clearTimer() {} });
   prewarm.noteShader(1, VS);
   prewarm.noteShader(2, FS);
+  const errors = [];
   const context = vm.createContext({
     renderGpu: { device }, webGpuObjects: objects, pipelinePrewarm: prewarm,
+    wgpuAsyncPipelinesEnabled: asyncPipelines, wgpuAsyncPipelineStats: { started: 0, ready: 0, failed: 0 },
     GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 }, GPUTextureUsage: { TEXTURE_BINDING: 4, COPY_DST: 2 }, GPUBufferUsage: { UNIFORM: 64, STORAGE: 128, COPY_DST: 8 },
     self: {}, console: { log() {} }, REVZ_COMPARE_FLIP: false, REVZ_COMPARE_FLIP_ALL: false,
     vpDiagDone: true,
     vpDiagFinalCmp: new Map(), webGpuPcfg: { ok: 0, fail: 0 }, dropSampler: null,
-    recordRendererError: () => {}
+    recordRendererError: (kind, message) => errors.push({ kind, message })
   });
   vm.runInContext(`${layoutsFunction}\n${pipelineFunction}`, context);
-  const template = (vertexModule = vsModule) => ({
-    desc: { vertex: { module: vertexModule, buffers: [] }, fragment: { module: fsModule },
+  // A pipeline without vertex buffers is a utility one (EFB or XFB copy, blit).
+  const template = (vertexModule = vsModule, buffers = []) => ({
+    desc: { vertex: { module: vertexModule, buffers }, fragment: { module: fsModule },
       primitive: { topology: "triangle-list", frontFace: "cw", cullMode: "back" }, multisample: { count: 1 } },
     target: { format: "rgba8unorm", writeMask: 15 }, depthBase: null, vsId: 1, fsId: 2
   });
-  return { context, created, objects, prewarm, template };
+  const geometry = () => template(vsModule, [{ arrayStride: 12, attributes: [{ shaderLocation: 0, format: "float32x3", offset: 0 }] }]);
+  return { context, created, pending, errors, objects, prewarm, template, geometry };
 }
 const settle = () => new Promise((r) => setImmediate(r));
 
@@ -94,6 +103,75 @@ test("a diagnostic module replacing the game's shader is neither taken nor recor
   assert.equal(h.prewarm.stats.misses, 0);
 });
 
+test("a new game pipeline compiles in the background and its draws wait for it", async () => {
+  const h = harness();
+  h.objects.pipeTpl.set(7, h.geometry());
+  assert.equal(h.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0"), null);
+  assert.equal(h.created.length, 0, "nothing compiled on the replay's sequence");
+  assert.equal(h.pending.length, 1);
+  assert.equal(h.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0"), null, "still compiling: still skipped");
+  assert.equal(h.pending.length, 1, "asked for once");
+
+  h.pending[0].resolve();
+  await settle();
+  const pipe = h.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0");
+  assert.equal(pipe.background, true);
+  assert.equal(h.prewarm.known.size, 1, "recorded for the next session's prewarm");
+  assert.deepEqual({ ...h.context.wgpuAsyncPipelineStats }, { started: 1, ready: 1, failed: 0 });
+});
+
+test("utility pipelines, prewarmed ones and ?wgpuasync=0 are not compiled in the background", () => {
+  const utility = harness();
+  utility.objects.pipeTpl.set(7, utility.template());
+  assert.ok(utility.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0"));
+  assert.equal(utility.pending.length, 0, "a skipped copy would present a stale image");
+
+  const off = harness({ asyncPipelines: false });
+  off.objects.pipeTpl.set(7, off.geometry());
+  assert.ok(off.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0"));
+  assert.equal(off.created.length, 1);
+  assert.equal(off.pending.length, 0);
+});
+
+test("a prewarmed game pipeline is taken at once", async () => {
+  const first = harness({ asyncPipelines: false });
+  first.objects.pipeTpl.set(7, first.geometry());
+  first.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0");
+  await settle();
+  const [[key]] = first.prewarm.known;
+
+  const h = harness();
+  h.objects.pipeTpl.set(7, h.geometry());
+  const prewarmed = { prewarmed: true };
+  h.prewarm.ready.set(key, prewarmed);
+  assert.equal(h.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0"), prewarmed);
+  assert.equal(h.pending.length, 0);
+});
+
+test("a background compile the device rejects leaves the pipeline missing and unrecorded", async () => {
+  const h = harness();
+  h.objects.pipeTpl.set(7, h.geometry());
+  h.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0");
+  h.pending[0].reject(new Error("invalid vertex layout"));
+  await settle();
+  assert.equal(h.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0"), null);
+  assert.equal(h.pending.length, 1, "not asked for again");
+  assert.equal(h.prewarm.known.size, 0);
+  assert.equal(h.context.wgpuAsyncPipelineStats.failed, 1);
+  assert.deepEqual(h.errors, [{ kind: "validation", message: "invalid vertex layout" }]);
+});
+
+test("a background compile finishing after the device was lost is dropped", async () => {
+  const h = harness();
+  h.objects.pipeTpl.set(7, h.geometry());
+  h.context.resolvePipeline(7, "rgba8unorm", null, null, false, "0/0");
+  h.context.renderGpu = null;
+  h.pending[0].resolve();
+  await settle();
+  assert.deepEqual([...h.objects.pipeVar.values()], [null]);
+  assert.equal(h.prewarm.known.size, 0);
+});
+
 test("?wgpuprewarm=0 travels page -> adapter -> worker load message", async () => {
   const { UpstreamWorkerAdapter } = await import("../src/upstream-worker-adapter.js");
   for (const [option, expected] of [[undefined, true], [false, false]]) {
@@ -102,4 +180,13 @@ test("?wgpuprewarm=0 travels page -> adapter -> worker load message", async () =
   }
   // The worker's load handler copies the field into loadCore's options.
   assert.match(between('case "load":', "case \"mountFile\""), /wgpuPipelinePrewarm: payload\.wgpuPipelinePrewarm,/);
+});
+
+test("?wgpuasync=0 travels page -> adapter -> worker load message", async () => {
+  const { UpstreamWorkerAdapter } = await import("../src/upstream-worker-adapter.js");
+  for (const [option, expected] of [[undefined, true], [false, false]]) {
+    const adapter = new UpstreamWorkerAdapter({ wgpuAsyncPipelines: option });
+    assert.equal(adapter.wgpuAsyncPipelines, expected);
+  }
+  assert.match(between('case "load":', "case \"mountFile\""), /wgpuAsyncPipelines: payload\.wgpuAsyncPipelines,/);
 });

@@ -125,10 +125,19 @@ JSON. Columns are flat arrays (one entry per block/edge) to keep it small.
   `5 table`, `6 indirect` (resolved constant `bctr`).
 - **Functions = regions**, the unit of compilation: one entry, the blocks
   reachable from it without crossing a call or another entry, their merged
-  `ranges`, and `hash`. The compiler may split or merge them.
+  `ranges`, and `hash`. The compiler may split or merge them. One entry is
+  crossed (analyzer 4): the one a block runs on into, ending on no flow
+  instruction. A routine entered at several of its instructions (a compiler's
+  register save and restore runs: an entry per register, one return) is then
+  one function, and the entries inside it are extra entries. Split at each, it
+  was a chain of one-instruction functions with a dispatch between every two:
+  6.5 % of the guest PC samples of a 3D platformer's hub scene. A function
+  that ends on a call still stops at the next entry.
 - **`extraEntries`**: addresses inside the region reached from outside it
   that the compiler cannot infer from the code: jump-table targets, resolved
-  indirect targets, code pointers (data words, lis/addi constants). Return
+  indirect targets, code pointers (data words, lis/addi constants) and the
+  inner entries above. The translator gives each a fragment of its own, from
+  that address to the end of the run (`translateWithContinuations`). Return
   points after an internal `bl` are not listed.
 - **`flags`**: bit0 real mode (IR=0), others reserved.
 - **`profileHits`**: profile blocks inside the region, weighted by the number
@@ -209,8 +218,18 @@ table, which OSLink turns into absolute addresses) and
 `null` when the linked module is not the planned one: `moduleHash` is
 FNV-1a 64 over the executable sections with every relocated word zeroed, so
 it does not depend on the load address. Region hashes of the relocated module
-are computed from guest memory right after linking. When to poll the list
-(each OSLink, or on a JIT miss in heap memory) belongs to the consumer.
+are computed from guest memory right after linking.
+
+The discio worker reads the list every 2 s once the optimisation starts
+(`startAotLinkPoll`). A list that changed and reads the same at two polls in a
+row goes to the flow's `linkModules`: OSLink puts a module in the list before
+it relocates it. Each module the plan has a REL plan for is relocated, and its
+region modules are formed as the DOL's are (`AotOptimizer.addLinkedModules`).
+Those a past session translated (same code at the same address, so the same
+keys) load from the cache; the others go into the running optimisation right
+after the module in hand, or start one. A module whose code is not the disc's
+is left to the JIT with an `error` event. The progress gets a `link` event
+`{ modules, units, cached, translate }`.
 
 ## Profile of earlier sessions
 

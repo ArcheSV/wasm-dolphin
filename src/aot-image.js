@@ -6,7 +6,7 @@ import { parseDolHeader } from "./dol.js";
 // Bounds that keep discovery around a second on hostile input: analysis costs
 // up to ~1 µs per executable word on an M4 Pro. Measured games have ~3 MiB of
 // code; a disc above the bound gets no plan and runs on the JIT as today.
-export const MAX_EXEC_BYTES = 4 << 20;
+export const MAX_EXEC_BYTES = 12 << 20; // Wii DOLs hold up to ~8 MiB of code
 export const MAX_IMAGE_BYTES = 24 << 20;
 
 export class GuestImage {

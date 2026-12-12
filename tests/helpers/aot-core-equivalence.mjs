@@ -106,7 +106,10 @@ export async function loadAotCore(coreDir = new URL("../../cores/dolphin/", impo
         if (kind === 1) return { offset, kind: "jump", targetPc: value };
         if (kind === 3) return { offset, kind: "heap", name: REGION_HEAP_NAMES[value & 1], form: value & 2 ? "offset" : "const" };
         if (kind === 5) return { offset, kind: "call", targetPc: value }; // a guest call as a wasm call (0142)
+        if (kind === 6) return { offset, kind: "callDispatch" }; // bctrl
         if (kind === 4) return { offset, kind: "hint", likely: value === 1 }; // branch hint (0131)
+        if (kind === 7) return { offset: 0, kind: "leaf", start: value >>> 0, end: offset >>> 0 }; // inlined callee
+        if (kind === 8) return { offset: 0, kind: "leafHash", lo: offset >>> 0, hi: value >>> 0 };
         return { offset, kind: "dispatch" };
       });
       const at = p + 16 + 4 * (entryCount + 3 * relocCount);

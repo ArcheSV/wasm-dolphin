@@ -1,0 +1,22 @@
+diff --git a/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp b/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp
+--- a/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp
++++ b/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp
+@@ -69,6 +69,18 @@
+ 
+   const auto hid_source = WiimoteCommon::GetHIDWiimoteSource(hid_source_number);
+ 
++#ifdef __EMSCRIPTEN__
++  // Otherwise remotes 2 to 4 would all connect at boot; they wait for a button press.
++  if (hid_source && GetNumber() != 0 && GetNumber() != WIIMOTE_BALANCE_BOARD)
++  {
++    hid_source->SetWiimoteDeviceIndex(GetNumber());
++    m_hid_source = hid_source;
++    m_hid_source->SetInterruptCallback(
++        std::bind_front(&WiimoteDevice::InterruptDataInputCallback, this));
++    return;
++  }
++#endif
++
+   if (hid_source)
+   {
+     hid_source->SetWiimoteDeviceIndex(GetNumber());

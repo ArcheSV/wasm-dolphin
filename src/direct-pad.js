@@ -5,13 +5,14 @@
 // the main thread writes each port's state straight into the core's shared
 // memory, where the SI poll reads it, instead of waiting for the worker's
 // presentation loop to copy it in. The core writes back what each poll read
-// and the rumble state the game set. Same layout as the header; the core
-// reports its layout version and a mismatch disables the path.
+// and the rumble state the game set, for the GameCube controller and the Wii
+// Remote. Same layout as the header; the core reports its layout version and a
+// mismatch disables the path.
 
 // Presses of one button the core takes between two polls: one reported now,
 // TapLatch::MAX_PENDING_TAPS (3) queued after it.
 export const DIRECT_PAD_MAX_TAPS = 4;
-export const DIRECT_PAD_LAYOUT = 2;
+export const DIRECT_PAD_LAYOUT = 3;
 export const DIRECT_PAD_PORTS = 4;
 export const DIRECT_PAD_SLOTS = 36;
 export const DIRECT_PAD_BUTTONS = 12;
@@ -35,7 +36,8 @@ export const SLOT = Object.freeze({
   PRESSES: 18,
   REPORTED_MASK: 30,
   TAPS_HIGH: 31,
-  EDGE_POLL_TIME: 32
+  EDGE_POLL_TIME: 32,
+  WII_RUMBLE: 34
 });
 
 const byte = (v) => Math.max(0, Math.min(0xff, Math.round(Number(v) || 0)));
@@ -125,6 +127,7 @@ export class DirectPad {
       rumbleGeneration: Atomics.load(v, b + SLOT.RUMBLE_GEN) >>> 0,
       reportedMask: Atomics.load(v, b + SLOT.REPORTED_MASK) >>> 0,
       edgePollTime: this.f64[(b + SLOT.EDGE_POLL_TIME) / 2],
+      wiiRumble: Atomics.load(v, b + SLOT.WII_RUMBLE),
       presses
     };
   }

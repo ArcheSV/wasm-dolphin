@@ -2,6 +2,7 @@
 // REL modules of the file system. `read(offset, length)` returns (or resolves
 // to) a Uint8Array; it is the only access to the disc, so the same code runs
 // on a File in the browser and on a file descriptor in Node.
+// A decrypted Wii partition stores the DOL, FST and file offsets divided by four (`wii`).
 
 const be32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
 
@@ -14,12 +15,13 @@ export const MAX_FST_BYTES = 16 << 20;
 export const MAX_RELS = 256;
 export const MAX_REL_TOTAL_BYTES = 64 << 20;
 
-export async function readDiscExecutables(read, { relFilter = (name) => /\.rel$/i.test(name) } = {}) {
+export async function readDiscExecutables(read, { relFilter = (name) => /\.rel$/i.test(name), wii = false } = {}) {
+  const scale = wii ? 4 : 1;
   const header = await read(0, 0x440);
   const gameId = String.fromCharCode(...header.subarray(0, 6));
-  const dolOffset = be32(header, 0x420);
-  const fstOffset = be32(header, 0x424);
-  const fstSize = be32(header, 0x428);
+  const dolOffset = be32(header, 0x420) * scale;
+  const fstOffset = be32(header, 0x424) * scale;
+  const fstSize = be32(header, 0x428) * scale;
 
   const dolHeader = await read(dolOffset, 0x100);
   let dolSize = 0x100;
@@ -39,18 +41,20 @@ export async function readDiscExecutables(read, { relFilter = (name) => /\.rel$/
   }
 
   const rels = [];
+  let fst = null;
   if (fstSize > 12 && fstSize <= MAX_FST_BYTES) {
-    const fst = await read(fstOffset, fstSize);
+    fst = await read(fstOffset, fstSize);
     let total = 0;
     for (const file of walkFst(fst)) {
       if (!relFilter(file.path)) continue;
       // Oversized or excess modules are left to the JIT.
       if (rels.length >= MAX_RELS || file.size > MAX_EXECUTABLE_BYTES || total + file.size > MAX_REL_TOTAL_BYTES) continue;
       total += file.size;
-      rels.push({ ...file, bytes: await read(file.offset, file.size) });
+      rels.push({ ...file, bytes: await read(file.offset * scale, file.size) });
     }
   }
-  return { gameId, dol, apploader, rels };
+  // header and fst go into the disc's cache key.
+  return { gameId, dol, apploader, rels, header, fst };
 }
 
 const MAX_NAME = 255;

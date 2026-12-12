@@ -79,6 +79,7 @@ export class UpstreamWorkerAdapter {
     expectedCoreSha256 = DEFAULT_UPSTREAM_CORE_SHA256,
     workerUrl = DEFAULT_WORKER_URL,
     onStatus = () => {},
+    onHostRequest = () => {},
     canvas = null,
     transferCanvas = null,
     replacePresenterCanvas = null,
@@ -131,6 +132,7 @@ export class UpstreamWorkerAdapter {
     fifoLog = false,
     efbCopyRam = false,
     efbNoDefer = false,
+    vertexLoader = "",
     wgpuMask = "",
     wgpuFallback = false,
     dstAlphaTwoPass = true,
@@ -193,6 +195,7 @@ export class UpstreamWorkerAdapter {
     wgpuVisualCadence = false,
     wgpuSessionRecover = false,
     wgpuPipelinePrewarm = true,
+    wgpuAsyncPipelines = true,
     gpuCompletionDiagnostics = false,
     wgpuDirtyRangeProjection = false,
     wgpuPassPackageProjection = false,
@@ -234,6 +237,7 @@ export class UpstreamWorkerAdapter {
     this.cpuThread = cpuThread;
     this.cpuCore = cpuCore;
     this.customRtc = customRtc;
+    this.onHostRequest = onHostRequest;
     this.ppcWasmJit = ppcWasmJit;
     this.ppcWasmJitTier = ppcWasmJitTier === "mixed" ? "mixed" : "guarded";
     this.ppcWasmJitForce = Boolean(ppcWasmJitForce);
@@ -278,6 +282,7 @@ export class UpstreamWorkerAdapter {
     this.fifoLog = Boolean(fifoLog);
     this.efbCopyRam = Boolean(efbCopyRam);
     this.efbNoDefer = Boolean(efbNoDefer);
+    this.vertexLoader = String(vertexLoader || "");
     this.wgpuMask = String(wgpuMask || "");
     this.wgpuFallback = Boolean(wgpuFallback);
     this.dstAlphaTwoPass = dstAlphaTwoPass !== false;
@@ -353,6 +358,7 @@ export class UpstreamWorkerAdapter {
     // ?wgpurecover=1: the worker pauses the core as soon as the device is lost.
     this.wgpuSessionRecover = Boolean(wgpuSessionRecover);
     this.wgpuPipelinePrewarm = wgpuPipelinePrewarm !== false;
+    this.wgpuAsyncPipelines = wgpuAsyncPipelines !== false;
     this.gpuCompletionDiagnostics = Boolean(gpuCompletionDiagnostics);
     this.wgpuDirtyRangeProjection = Boolean(wgpuDirtyRangeProjection);
     this.wgpuPassPackageProjection = Boolean(wgpuPassPackageProjection);
@@ -559,6 +565,7 @@ export class UpstreamWorkerAdapter {
       fifoLog: this.fifoLog,
       efbCopyRam: this.efbCopyRam,
       efbNoDefer: this.efbNoDefer,
+      vertexLoader: this.vertexLoader,
       wgpuMask: this.wgpuMask,
       wgpuFallback: this.wgpuFallback,
       dstAlphaTwoPass: this.dstAlphaTwoPass,
@@ -619,6 +626,7 @@ export class UpstreamWorkerAdapter {
       wgpuVisualCadence: this.wgpuVisualCadence,
       wgpuSessionRecover: this.wgpuSessionRecover,
       wgpuPipelinePrewarm: this.wgpuPipelinePrewarm,
+      wgpuAsyncPipelines: this.wgpuAsyncPipelines,
       gpuCompletionDiagnostics: this.gpuCompletionDiagnostics,
       wgpuDirtyRangeProjection: this.wgpuDirtyRangeProjection,
       wgpuPassPackageProjection: this.wgpuPassPackageProjection,
@@ -700,13 +708,14 @@ export class UpstreamWorkerAdapter {
     for (const port of this.padPorts.requestedPorts()) this.publishPadState(port);
   }
 
-  async mountGame(file) {
+  // wii: { miiPlaza?, systemSettings?, sidewaysRemote? }, see prepareWiiConsole in the worker.
+  async mountGame(file, wii = {}) {
     const _t_mountStart = performance.now();
     console.log(`[boot-phase] mountGame() entry at perf.now=${_t_mountStart.toFixed(1)}ms (file=${file?.size ?? "?"}B name=${file?.name ?? "?"})`);
     await this.load();
     const _t_afterLoad = performance.now();
     console.log(`[boot-phase] mountGame() after this.load() at perf.now=${_t_afterLoad.toFixed(1)}ms (load took ${(_t_afterLoad - _t_mountStart).toFixed(1)}ms)`);
-    const response = await this.request("mountFile", { file });
+    const response = await this.request("mountFile", { file, ...wii });
     const _t_afterMount = performance.now();
     console.log(`[boot-phase] mountGame() mountFile responded at perf.now=${_t_afterMount.toFixed(1)}ms (mountFile took ${(_t_afterMount - _t_afterLoad).toFixed(1)}ms)`);
     this.applyMetadata(response);
@@ -775,6 +784,16 @@ export class UpstreamWorkerAdapter {
 
   setInputState(state) {
     this.setPadState(0, state);
+  }
+
+  // Works without booting the disc.
+  async readDiscFiles(file, paths) {
+    await this.load();
+    return (await this.request("readDiscFiles", { file, paths })).files;
+  }
+
+  setWiiInput(changes) {
+    if (changes.length) this.post("setWiiInput", { changes });
   }
 
   // port 0-3. A state plugs the port in unless connected is false; an
@@ -973,6 +992,19 @@ export class UpstreamWorkerAdapter {
     });
   }
 
+  // Can be called during a game. For the boot, use mountFile's sidewaysRemote.
+  setWiiNunchuk(attached) {
+    if (this.loaded) this.post("setWiiNunchuk", { attached: attached === true });
+  }
+
+  // Factors of the console's speed; emulationSpeed 0 removes the limit. Also kept for the next boot.
+  async setSpeed({ emulationSpeed = this.emulationSpeed, cpuOverclock = this.cpuOverclock } = {}) {
+    this.emulationSpeed = emulationSpeed;
+    this.cpuOverclock = cpuOverclock;
+    if (!this.loaded) return { applied: false, reason: "core-not-loaded" };
+    return this.request("setSpeed", { emulationSpeed, cpuOverclock });
+  }
+
   // Display filter (src/wgpu-display-filter.js): sharpness, fit, display
   // box; merged into what the next boot gets, and sent to a running worker.
   async setDisplayFilter(filter = {}) {
@@ -989,7 +1021,7 @@ export class UpstreamWorkerAdapter {
     this.post("setAudioMuted", { muted: Boolean(muted) });
   }
 
-  async configureAudioWorklet({ enabled, muted, sab, targetFrames, rateControl = false, rateMaxPpm = AUDIO_PCM_MAX_RATE_PPM, ringLowMs = null }) {
+  async configureAudioWorklet({ enabled, muted, sab, targetFrames, rateControl = false, rateMaxPpm = AUDIO_PCM_MAX_RATE_PPM, ringLowMs = null, stretch = false }) {
     if (!this.loaded) return { active: false, reason: "core-not-loaded" };
     const response = await this.request("configureAudioWorklet", {
       enabled: Boolean(enabled),
@@ -999,6 +1031,7 @@ export class UpstreamWorkerAdapter {
       rateControl: Boolean(rateControl),
       rateMaxPpm: Number(rateMaxPpm) || AUDIO_PCM_MAX_RATE_PPM,
       ringLowMs: Number(ringLowMs) || null,
+      stretch: Boolean(stretch),
     });
     if (enabled && !response.active) {
       this.onStatus(`AudioWorklet producer unavailable; using legacy audio: ${response.reason || "unknown"}`);
@@ -1382,6 +1415,10 @@ export class UpstreamWorkerAdapter {
     }
     if (message?.type === "direct-pad") {
       this.attachDirectPad(message);
+      return;
+    }
+    if (message?.type === "hostRequest") {
+      this.onHostRequest(message.request);
       return;
     }
     if (message?.type === "aot-progress" && message.event) {

@@ -14,6 +14,7 @@ netplay.
 ```js
 host.setPad(port, state);         // port 0-3 = GameCube ports 1-4
 host.connectPad(port, connected); // true plugs the port in, false unplugs it
+host.setWiiNunchuk(attached);     // a Nunchuk in every Wii Remote, or none
 ```
 
 - `setPad` plugs the port in if it was unplugged, then sets its state. It
@@ -24,6 +25,9 @@ host.connectPad(port, connected); // true plugs the port in, false unplugs it
 - Both can be called before a game is loaded: the last request per port is
   applied as soon as the core is up. This holds for the worker adapter and for
   the main-thread one (`video=ogl&oglproxy=main`).
+- `setWiiNunchuk` with a game running swaps the extension at the remotes' next
+  update, and the game sees it plugged in or pulled out; at boot,
+  `mountFile`'s `sidewaysRemote` decides.
 - Fields left out of `state` (or `undefined`) are neutral (sticks centred,
   nothing pressed). Byte fields are rounded and clamped to 0-255. A field that
   is not a finite number (`NaN`, `Infinity`, a string) throws a `TypeError`,
@@ -91,7 +95,7 @@ guests send their pads):
 | `host.enableRemotePad(port, true \| false)` | Gives `port` to a streamed guest, or takes it back (kick, leave). Only such ports go through the direct block; the host's own ports never do. |
 | `host.setRemotePad(port, state, { inputSeq, rxTime })` | As `setPad`, plus the guest's packet sequence (u16) and its reception time (`performance.timeOrigin + performance.now()`), echoed once an SI poll read the state. Refused (false) on a port not given to a guest, on an unplugged port (it never plugs a port in), on an older sequence, on an invalid state. |
 | `host.tapPad(port, presses)` | Presses since the last update, maybe already released (press counters of a lossy channel): a button mask (one each), or 12 per-button counts when a lost burst reveals several presses of a button at once. The SI poll reports every one of them, held until a poll of a later 1/50 s window, with a release window between two presses of the same button, also when the button is still held. Up to 4 presses per button between two polls (one reported, 3 queued); more are dropped. Returns false without the block or on a port not given to a guest (hold them yourself). |
-| `host.padFeedback(port)` | `{ pollCount, appliedSeq, appliedRxTime, pollTime, edgePollTime, rumble, rumbleGeneration, reportedMask, presses[12] }`: what the last poll read, when, the game's rumble on that port (patch 0095, `Pad::Rumble`), and the press edges the game was given per button. |
+| `host.padFeedback(port)` | `{ pollCount, appliedSeq, appliedRxTime, pollTime, edgePollTime, rumble, rumbleGeneration, wiiRumble, reportedMask, presses[12] }`: what the last poll read, when, the game's rumble on that port's GameCube controller (patch 0095, `Pad::Rumble`), the motor of the Wii Remote of that number (the `Motor` output of the core's `Web/N/Browser` device for Wii Remote N + 1), and the press edges the game was given per button. |
 | `host.captureVideoTrack()` | A video `MediaStreamTrack` fed by the emulation worker, one `VideoFrame` per presented frame (software: RGBA copy; wgpu: the presented canvas, minus frames carrying the diagnostic input marker), without the page's main thread in between. Null without `MediaStreamTrackGenerator`, with OGL, or when the page owns the canvas (`host.streamCaptureUnsupported()` says why). |
 | `host.stopVideoCapture()` | Ends it (room closed). A track stopped by the page ends it too. |
 | `await host.streamCaptureStats()` | Frames, drops (consumer behind), errors, worker ms per frame. |

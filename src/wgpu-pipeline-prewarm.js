@@ -40,6 +40,11 @@ export function requestedWgpuPipelinePrewarm(search = globalThis.location?.searc
   return new URLSearchParams(search).get("wgpuprewarm") !== "0";
 }
 
+// ?wgpuasync=0 compiles pipelines in place: no draw is skipped, but each compile stalls the game.
+export function requestedWgpuAsyncPipelines(search = globalThis.location?.search ?? "") {
+  return new URLSearchParams(search).get("wgpuasync") !== "0";
+}
+
 // 53-bit FNV-1a over UTF-16 code units: a name for a WGSL text, not a
 // security boundary (the text itself is stored next to it and compared).
 export function wgslHash(text) {

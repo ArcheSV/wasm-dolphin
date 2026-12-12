@@ -275,6 +275,126 @@ test("aot region: chained modules are keyed region-v2, the others region-v1", as
   assert.equal(chained.slice(10), (await regionModuleKey(members, parts)).slice(10), "same members, same hash");
 });
 
+const LINK = { linksOffset: 256, count: 64, epochOffset: 16, msrOffset: 20, msrSet: 0x30, flagsOffset: 24, flagsClear: 4 };
+const MSR_ON = 0x8030;
+const EPOCH = 5;
+
+// region_chain stands in for the core's RegionChainNext: it fills the link of each pc in `owner`.
+async function linkedRegions() {
+  const [A, B] = program();
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  const u32 = new Uint32Array(memory.buffer);
+  const table = new WebAssembly.Table({ element: "anyfunc", initial: 3 });
+  const owner = new Map([[0x1000, 1], [0x1004, 1], [0x1008, 1], [0x2000, 2]]);
+  const linkAt = (pc) => (STATE + LINK.linksOffset + 16 * ((pc >>> 2) & (LINK.count - 1))) / 4;
+  const asked = [];
+  const region_chain = (state) => {
+    const pc = u32[(state + PC) / 4];
+    asked.push(pc);
+    const handle = owner.get(pc) ?? 0;
+    if (handle) u32.set([pc | 1, handle, EPOCH], linkAt(pc));
+    return handle;
+  };
+  const opts = { helpers: HELPERS, pcOffset: PC, memoryPages: 1, chain: true, link: LINK };
+  const r1 = await instantiate(assembleRegion([A], opts), { memory, chain: { region_chain, table } });
+  const r2 = await instantiate(assembleRegion([B], opts), { memory, chain: { region_chain, table } });
+  table.set(1, r1.f);
+  table.set(2, r2.f);
+  const run = () => {
+    asked.length = 0;
+    r1.set(COUNT, 0);
+    r1.set(LINK.epochOffset, EPOCH);
+    r1.set(LINK.msrOffset, MSR_ON);
+    r1.set(LINK.flagsOffset, 3);
+    assert.equal(r1.run(0x1000), 0);
+    assert.equal(r1.word(COUNT), 111, "A, B, then A's second block");
+    assert.equal(r1.word(PC), 0x80009000);
+    return [...asked];
+  };
+  return { r1, u32, linkAt, run, asked };
+}
+
+test("aot region: a link that holds is followed without asking the core", async () => {
+  const { run } = await linkedRegions();
+  // A -> B is static, B -> 0x1004 computed; 0x80009000 has no region, so the core is always asked.
+  assert.deepEqual(run(), [0x2000, 0x1004, 0x80009000], "empty links: every exit asks");
+  assert.deepEqual(run(), [0x80009000], "the two links the core filled are followed");
+});
+
+test("aot region: a link is not followed once the epoch moved, the mode changed or its slot holds another pc", async () => {
+  const { r1, u32, linkAt, run, asked } = await linkedRegions();
+  run();
+  asked.length = 0;
+  r1.set(COUNT, 0);
+  r1.set(LINK.epochOffset, EPOCH + 1);
+  assert.equal(r1.run(0x1000), 0);
+  assert.deepEqual(asked, [0x2000, 0x1004, 0x80009000], "another epoch: every exit asks");
+  assert.equal(r1.word(COUNT), 111);
+  for (const [what, msr, flags] of [["performance monitor", MSR_ON, 3 | 4], ["data translation off", MSR_ON & ~0x10, 3], ["instruction translation off", MSR_ON & ~0x20, 3]]) {
+    asked.length = 0;
+    r1.set(COUNT, 0);
+    r1.set(LINK.epochOffset, EPOCH);
+    r1.set(LINK.msrOffset, msr);
+    r1.set(LINK.flagsOffset, flags);
+    assert.equal(r1.run(0x1000), 0);
+    assert.deepEqual(asked, [0x2000, 0x1004, 0x80009000], `${what}: every exit asks`);
+  }
+  u32.set([(0x2000 + 4 * LINK.count) | 1, 1, EPOCH], linkAt(0x2000));
+  assert.deepEqual(run(), [0x2000, 0x80009000], "a slot holding another pc is a miss, filled again");
+  assert.deepEqual(run(), [0x80009000]);
+});
+
+test("aot region: a computed target in the module itself takes its link too, and goes back to the core when it has none", async () => {
+  // A and B in one region: B returns to A's second entry through a dispatch.
+  const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+  const u32 = new Uint32Array(memory.buffer);
+  const table = new WebAssembly.Table({ element: "anyfunc", initial: 2 });
+  const asked = [];
+  let vouch = false;
+  const region_chain = (state) => {
+    const pc = u32[(state + PC) / 4];
+    asked.push(pc);
+    if (!vouch || pc !== 0x1004) return 0;
+    u32.set([pc | 1, 1, EPOCH], (STATE + LINK.linksOffset + 16 * ((pc >>> 2) & (LINK.count - 1))) / 4);
+    return 1;
+  };
+  const r = await instantiate(assembleRegion(program(), { helpers: HELPERS, pcOffset: PC, memoryPages: 1, chain: true, link: LINK }), { memory, chain: { region_chain, table } });
+  table.set(1, r.f);
+  const start = () => { asked.length = 0; r.set(COUNT, 0); r.set(LINK.epochOffset, EPOCH); r.set(LINK.msrOffset, MSR_ON); r.set(LINK.flagsOffset, 3); return r.run(0x1000); };
+  assert.equal(start(), 0, "the core refuses: back to its dispatcher");
+  assert.deepEqual([r.word(COUNT), r.word(PC), asked], [11, 0x1004, [0x1004]], "A's first block and B ran; state.pc is the target");
+  vouch = true;
+  assert.equal(start(), 0);
+  assert.deepEqual([r.word(COUNT), asked], [111, [0x1004, 0x80009000]], "the core vouches and fills the link");
+  assert.equal(start(), 0);
+  assert.deepEqual([r.word(COUNT), asked], [111, [0x80009000]], "then the link is followed");
+});
+
+test("aot region: link stubs are named, hinted likely, and leave the fragments' indexes alone", async () => {
+  const opts = { helpers: HELPERS, pcOffset: PC, memoryPages: 1, chain: true };
+  const [A] = program();
+  const plain = assembleRegion([A], opts), linked = assembleRegion([A], { ...opts, link: LINK });
+  assert.deepEqual(linked.entries, plain.entries);
+  const names = new TextDecoder().decode(WebAssembly.Module.customSections(new WebAssembly.Module(linked.bytes), "name")[0]);
+  for (const n of ["r00001000_link", "r00001000_to00002000", "r00001000_to80009000"]) assert.ok(names.includes(n), n);
+  const hints = checkBranchHintSection(linked.bytes);
+  assert.deepEqual(hints.errors, [], "a section V8 keeps");
+  assert.deepEqual(hints.entries.map((h) => h.likely), [true, true, true], "the computed-target stub and one per static target");
+  assert.throws(() => assembleRegion([A], { ...opts, chain: false, link: LINK }), /links need the chaining exit stub/);
+  assert.throws(() => assembleRegion([A], { ...opts, link: { ...LINK, count: 48 } }), /power of two/);
+});
+
+test("aot region: a module with links has its own key, which follows the layout it reads", async () => {
+  const members = [{ entry: 0x1000, sha256: "a".repeat(64) }];
+  const parts = { compilerVersion: 5, codegenMask: 0, chain: true };
+  const plain = await regionModuleKey(members, parts);
+  const linked = await regionModuleKey(members, { ...parts, link: LINK });
+  assert.match(linked, /^region-v2:00000005:00000000:[0-9a-f]{64}$/);
+  assert.notEqual(linked, plain);
+  assert.notEqual(await regionModuleKey(members, { ...parts, link: { ...LINK, linksOffset: 272 } }), linked, "another layout, other bytes");
+  assert.equal(await regionModuleKey(members, { ...parts, link: { ...LINK } }), linked);
+});
+
 test("aot region: without chain (a core before 0102) the module imports neither region_chain nor the table", () => {
   const opts = { helpers: HELPERS, pcOffset: PC, memoryPages: 1 };
   const names = (o) => WebAssembly.Module.imports(new WebAssembly.Module(assembleRegion(program(), o).bytes)).map((i) => i.name);

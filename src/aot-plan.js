@@ -8,7 +8,7 @@ import { PROFILE_REAL_MODE } from "./aot-profile.js";
 import { IncrementalSha256 } from "./incremental-sha256.js";
 
 export const PLAN_SCHEMA = "salon-aot-plan/1";
-export const ANALYZER_VERSION = 3; // 2: per-region sha256, extraEntries, plan identity; 3: jump tables bounded by a masked index
+export const ANALYZER_VERSION = 4; // 2: per-region sha256, extraEntries, plan identity; 3: jump tables bounded by a masked index; 4: inner entries stay in their function
 export const HASH_ALGORITHM = "fnv1a64";
 
 // FNV-1a 64 over guest bytes in memory order. Kept in two 32-bit halves:
@@ -90,8 +90,8 @@ export function mergeRanges(ranges) {
 export function planModule(result, { id = 0, kind = "dol", read32, profile = null, extra = {} } = {}) {
   const { blocks, edges } = result;
   // Entries from outside a region that its compiler cannot infer from the
-  // code alone: jump-table targets, resolved indirect targets, code pointers.
-  const outside = new Set(result.codePointers ?? []);
+  // code alone: jump-table targets, resolved indirect targets, code pointers, inner entries.
+  const outside = new Set([...(result.codePointers ?? []), ...(result.innerEntries ?? [])]);
   for (const t of result.jumpTables) for (const x of t.targets) outside.add(x);
   for (const site of result.indirectSites) for (const x of site.resolved ?? []) outside.add(x);
   const outsideSorted = [...outside].sort((a, b) => a - b);

@@ -1,3 +1,6 @@
+import { readDiscExecutables } from "./aot-disc.js";
+import { buildMiiDatabase, MII_DATABASE_PATH } from "./mii-database.js";
+import { WII_POINTER_CALIBRATION } from "./wii-input.js";
 import { asDiscBlob } from "./remote-disc.js";
 import { readSwapRing, readViRing } from "./harness-vi-ring.js";
 import { createPipelineLog } from "./harness-pipeline-log.js";
@@ -34,6 +37,7 @@ import { migrateLegacyJitIdb, openAotBlockStore, openAotCache, readDiscKeyFromFi
 import {
   JIT_CACHE_ENTRY_KEY_SCHEMA,
   canonicalCoreFingerprint,
+  canonicalDiscKey,
   classifyJitCacheIdentity,
   verifyCanonicalWasmBlockKey
 } from "./jit-cache-identity.js";
@@ -337,6 +341,31 @@ async function harnessPcSampler({ action, periodMs } = {}) {
   harnessPcSamplerRun = startPcSampler({ buffer: moduleInstance.HEAPU8.buffer, pcAddress, periodMs: Number(periodMs) || 0.25 });
   return { started: true, pcAddress, pcNow: api?.getPpcPc?.() ?? null };
 }
+// Harness only; needs region code translated with debug bit 1 (?disable=2).
+// "stop" returns samples per block (0 is `outside`, the CPU loop) and [start, runs] pairs.
+let harnessBlockProfileRun = null;
+async function harnessBlockProfile({ action, periodMs } = {}) {
+  if (!harnessEnabled) return { error: "harness hooks are off" };
+  const at = (moduleInstance?._DolphinWeb_RegionBlockProfile?.() ?? 0) >>> 0;
+  if (!at) return { error: "core has no DolphinWeb_RegionBlockProfile" };
+  const words = new Uint32Array(moduleInstance.HEAPU8.buffer);
+  const slots = words[(at >>> 2) + 1], first = (at >>> 2) + 2;
+  if (action === "stop") {
+    if (!harnessBlockProfileRun) return { error: "block profile not running" };
+    const run = harnessBlockProfileRun;
+    harnessBlockProfileRun = null;
+    const samples = await run.stop();
+    const runs = [];
+    for (let slot = 0; slot < slots; slot += 1) {
+      if (words[first + slot]) runs.push([(0x80000000 + slot * 4) >>> 0, words[first + slot]]);
+    }
+    return { samples, runs, slots };
+  }
+  harnessBlockProfileRun?.stop();
+  words.fill(0, first, first + slots);
+  harnessBlockProfileRun = startPcSampler({ buffer: moduleInstance.HEAPU8.buffer, pcAddress: at, periodMs: Number(periodMs) || 0.02, spin: true });
+  return { started: true, slots };
+}
 // QA harness only: copy the core's region JIT counters (P4), layout decoded
 // by harness/lib/jit-region-stats.mjs. sampleEvery >= 0 switches them on and
 // resets them; absent, they are only read. Copied twice, back to back, so the
@@ -574,7 +603,20 @@ function harnessJitRegionStats({ sampleEvery, pcs } = {}) {
   return { bytes: copy(), again: copy(), installSamples: harnessRegionInstallSamples(heap), layoutRefused, layoutHash, layout: harnessHeapLayout(moduleInstance),
     heapPatched: aotHeapPatched, heapPatchedBytes: aotHeapPatchedBytes, heapPatchFailed: aotHeapPatchFailed,
     regionChain: harnessRegionChainStats(heap), regionSleep: harnessRegionSleepStats(), ledger: harnessRegionLedger(pcs),
-    regionCalls: harnessRegionCallStats(), missTop: harnessRegionMissTop(heap) };
+    regionCalls: harnessRegionCallStats(), missTop: harnessRegionMissTop(heap), rechecks: harnessRegionRechecks() };
+}
+function harnessRegionRechecks() {
+  const read = moduleInstance?._DolphinWeb_AotRegionRechecks;
+  if (!read) return null;
+  const out = moduleInstance._malloc(12);
+  if (!out) return null;
+  try {
+    read(out);
+    const [invalidatedKept, reverified, scans] = new Uint32Array(moduleInstance.HEAPU8.buffer, out, 3);
+    return { invalidatedKept, reverified, scans };
+  } finally {
+    moduleInstance._free(out);
+  }
 }
 // Guest calls made by region code as wasm calls (patch 0142): calls, returns
 // elsewhere than the continuation, codes passed up, calls past the depth
@@ -892,6 +934,9 @@ function releaseWgpuReadback() {
 // (src/wgpu-pipeline-prewarm.js). null when off (?wgpuprewarm=0) or not wgpu.
 let wgpuPipelinePrewarmEnabled = true;
 let pipelinePrewarm = null;
+// Compiles new game pipelines in the background. ?wgpuasync=0 turns it off.
+let wgpuAsyncPipelinesEnabled = true;
+const wgpuAsyncPipelineStats = { started: 0, ready: 0, failed: 0 };
 // The loaded core's identity: a pipeline list belongs to one core build.
 let coreBuildFingerprint = "";
 let wgpuVisualCadenceResources = null;
@@ -2215,6 +2260,7 @@ async function handleMessage(type, payload) {
         fifoLog: payload.fifoLog,
         efbCopyRam: payload.efbCopyRam,
         efbNoDefer: payload.efbNoDefer,
+        vertexLoader: payload.vertexLoader,
         wgpuMask: payload.wgpuMask,
         wgpuFallback: payload.wgpuFallback,
         dstAlphaTwoPass: payload.dstAlphaTwoPass,
@@ -2271,6 +2317,7 @@ async function handleMessage(type, payload) {
         wgpuVisualCadence: payload.wgpuVisualCadence,
         wgpuSessionRecover: payload.wgpuSessionRecover,
         wgpuPipelinePrewarm: payload.wgpuPipelinePrewarm,
+        wgpuAsyncPipelines: payload.wgpuAsyncPipelines,
         wgpuPassPackageProjection: payload.wgpuPassPackageProjection,
         wgpuUploadRunProjection: payload.wgpuUploadRunProjection,
         wgpuUboComputeProjection: payload.wgpuUboComputeProjection,
@@ -2282,7 +2329,11 @@ async function handleMessage(type, payload) {
       // Before any boot: Dolphin opens the GCI folder when the card goes in.
       return { ...metadataPayload(), userData: await startUserDataPersistence(payload.savesMode) };
     case "mountFile":
-      return mountFileTracked(payload.file);
+      return mountFileTracked(payload.file, payload);
+    case "readDiscRange":
+      return readDiscRange(payload.offset, payload.length);
+    case "readDiscFiles":
+      return readDiscFiles(payload.file, payload.paths);
     case "flushUserData":
     case "listUserData":
     case "exportMemcard":
@@ -2303,6 +2354,18 @@ async function handleMessage(type, payload) {
       return {};
     case "streamCaptureStats":
       return { stats: { ...streamCapture.stats } };
+    case "setWiiInput":
+      for (const [index, level] of payload.changes) api?.setWiiInput?.(index, level);
+      return {};
+    case "setWiiNunchuk":
+      api?.setWiiNunchukAttached?.(payload.attached ? 1 : 0);
+      return {};
+    case "setSpeed":
+      // The core returns 0 for a factor out of range and keeps the current one.
+      return {
+        cpuOverclock: api?.setCpuOverclock?.(Number(payload.cpuOverclock)) === 1,
+        emulationSpeed: api?.setEmulationSpeed?.(Number(payload.emulationSpeed)) === 1
+      };
     case "setInputMask":
       inputMask = payload.mask >>> 0;
       api?.setInputMask(inputMask);
@@ -2498,6 +2561,8 @@ async function handleMessage(type, payload) {
       return harnessUniqueFramesRequest(payload);
     case "validationPcSampler":
       return harnessPcSampler(payload);
+    case "validationBlockProfile":
+      return harnessBlockProfile(payload);
     case "validationHeapStats": {
       // Diagnostics (harness hooks on): malloc's use of the wasm heap
       // (DolphinWeb_HeapStats). headroom: what is left above the arena
@@ -2598,6 +2663,8 @@ async function handleMessage(type, payload) {
           : undefined,
         count: harnessWgslCorpus?.size ?? 0
       };
+    case "validationReadAsyncPipelines":
+      return { enabled: wgpuAsyncPipelinesEnabled, ...wgpuAsyncPipelineStats };
     case "validationReadPipelinePrewarm":
       return pipelinePrewarm ? pipelinePrewarm.snapshot() : { enabled: false, why: !hardwareVideoBackend ? "not video=wgpu" : !wgpuPipelinePrewarmEnabled ? "wgpuprewarm=0" : "not started" };
     case "validationReadDetTrace":
@@ -2904,6 +2971,7 @@ async function handleMessage(type, payload) {
         rateControl: Boolean(payload.rateControl),
         rateMaxPpm: Number(payload.rateMaxPpm) || undefined,
         ringLowMs: Number(payload.ringLowMs) || null,
+        stretch: Boolean(payload.stretch),
       });
       if (result.active) api?.setAudioMuted?.(payload.muted ? 1 : 0);
       return result;
@@ -2966,6 +3034,7 @@ async function loadCore({
   fifoLog = false,
   efbCopyRam = false,
   efbNoDefer = false,
+  vertexLoader = "",
   wgpuMask = "",
   wgpuFallback = false,
   dstAlphaTwoPass = true,
@@ -3023,6 +3092,7 @@ async function loadCore({
   wgpuVisualCadence: requestedWgpuVisualCadence = false,
   wgpuSessionRecover: requestedWgpuSessionRecover = false,
   wgpuPipelinePrewarm: requestedWgpuPipelinePrewarm = true,
+  wgpuAsyncPipelines: requestedWgpuAsyncPipelines = true,
   wgpuPassPackageProjection: requestedWgpuPassPackageProjection = false,
   wgpuUploadRunProjection: requestedWgpuUploadRunProjection = false,
   wgpuUboComputeProjection: requestedWgpuUboComputeProjection = false,
@@ -3203,6 +3273,7 @@ async function loadCore({
   destroyWgpuVisualCadenceResources();
   hardwareVideoBackend = videoBackend === "WebGPU-Real";
   wgpuPipelinePrewarmEnabled = requestedWgpuPipelinePrewarm !== false;
+  wgpuAsyncPipelinesEnabled = requestedWgpuAsyncPipelines !== false;
   pipelinePrewarm?.stop();
   pipelinePrewarm = null;
   wgpuVisualCadenceEnabled = Boolean(requestedWgpuVisualCadence);
@@ -3533,6 +3604,8 @@ async function loadCore({
     dolphinXfbNoDecode: Boolean(xfbNoDecode),
     dolphinEfbCopyRam: Boolean(efbCopyRam),
     dolphinEfbNoDefer: Boolean(efbNoDefer),
+    // Dolphin's VertexLoaderType. An unknown name falls back to "native".
+    dolphinVertexLoader: Math.max(0, ["native", "software", "compare"].indexOf(vertexLoader)),
     // Ranks the instructions that block JIT compilation (?jitverbose=1).
     dolphinWebVerbosePpcJit: Boolean(jitVerbose),
     dolphinFrameCap: (frameCapTarget = Number(frameCap) || 0),
@@ -4368,6 +4441,9 @@ function bindApi(module) {
     getVideoStats: optionalCwrap("GetVideoStats", "string", []),
     reset: cwrap("Reset", null, []),
     setInputMask: cwrap("SetInputMask", null, ["number"]),
+    setWiiInput: optionalCwrap("SetWiiInput", null, ["number", "number"]),
+    setWiiNunchukAttached: optionalCwrap("SetWiiNunchukAttached", null, ["number"]),
+    setWiiSystemSettings: optionalCwrap("SetWiiSystemSettings", null, ["number", "number"]),
     setInputState:
       typeof module._SetInputState === "function"
         ? (state) =>
@@ -4450,6 +4526,7 @@ function bindApi(module) {
     getRootEntryOffset: cwrap("GetRootEntryOffset", "number", ["number"]),
     getRootEntrySize: cwrap("GetRootEntrySize", "number", ["number"]),
     readDisc: cwrap("ReadDisc", "number", ["number", "number", "number"]),
+    readDiscFile: cwrap("ReadDiscFile", "number", ["string", "number", "number", "number"]),
     audioSampleRate: optionalCwrap("AudioSampleRate", "number", []),
     audioChannels: optionalCwrap("AudioChannels", "number", []),
     audioBufferFrames: optionalCwrap("AudioBufferFrames", "number", []),
@@ -5015,18 +5092,95 @@ function mountedDiscNeeds() {
   return { boundingBox: value === 1 };
 }
 
-async function mountFileTracked(file) {
+async function mountFileTracked(file, wii = {}) {
   const id = ++mountSeq;
   coreBootInFlight += 1;
   try {
-    return await mountFile(file);
+    return await mountFile(file, wii);
   } finally {
     coreBootInFlight -= 1;
     lastMountDone = Math.max(lastMountDone, id);
   }
 }
 
-async function mountFile(file) {
+// Dolphin's default pointer range overshoots a mouse cursor.
+function calibrateWiiPointer(fs) {
+  const ini = "/dolphin-user/Config/WiimoteNew.ini";
+  try {
+    const text = fs.readFile(ini, { encoding: "utf8" });
+    if (!text.includes("IR/Total Yaw")) fs.writeFile(ini, text + WII_POINTER_CALIBRATION);
+  } catch (error) {
+    postStatus(`Wii pointer left uncalibrated: ${error.message}`);
+  }
+}
+
+// Has to run before boot, or the game never sees these Miis.
+function writeMiiPlaza(fs, plaza) {
+  let existing = null;
+  try {
+    existing = fs.readFile(MII_DATABASE_PATH);
+  } catch {
+    // No database on this NAND yet: buildMiiDatabase creates one.
+  }
+  fs.mkdirTree(MII_DATABASE_PATH.slice(0, MII_DATABASE_PATH.lastIndexOf("/")));
+  fs.writeFile(MII_DATABASE_PATH, buildMiiDatabase(existing, plaza));
+}
+
+// miiPlaza holds RFLCharData entries of 0x4A bytes.
+function prepareWiiConsole(fs, { miiPlaza = null, systemSettings = null, sidewaysRemote = false }) {
+  if (miiPlaza) writeMiiPlaza(fs, miiPlaza);
+  if (systemSettings) api.setWiiSystemSettings?.(systemSettings.widescreen ? 1 : 0, systemSettings.language);
+  api.setWiiNunchukAttached?.(sidewaysRemote ? 0 : 1);
+  calibrateWiiPointer(fs);
+}
+
+// For the Wii Menu's banners, without booting the disc. Missing files come back as null.
+function readDiscFiles(file, paths) {
+  const fs = moduleInstance.FS;
+  const image = sanitizeDiscFileName(file.name);
+  try {
+    fs.mkdir(WORKERFS_MOUNT_DIR);
+  } catch {
+    // Already mounted once.
+  }
+  if (mounted) fs.unmount(WORKERFS_MOUNT_DIR);
+  fs.mount(resolveWorkerFs(moduleInstance), { blobs: [{ name: image, data: file }] }, WORKERFS_MOUNT_DIR);
+  mounted = true;
+  if (!api.mountDisc(`${WORKERFS_MOUNT_DIR}/${image}`)) throw new Error("Upstream Dolphin DiscIO rejected the selected disc");
+  const files = {};
+  for (const name of paths) files[name] = readWholeDiscFile(name);
+  return { files };
+}
+
+// Decrypted bytes of the game partition, which code discovery reads the DOL and FST from.
+function readDiscRange(offset, length) {
+  const pointer = moduleInstance._malloc(length);
+  if (!pointer) throw new Error(`Unable to allocate ${length} bytes for a disc read`);
+  try {
+    const read = api.readDisc(offset, length, pointer);
+    return { bytes: read === length ? moduleInstance.HEAPU8.slice(pointer, pointer + length) : null };
+  } finally {
+    moduleInstance._free(pointer);
+  }
+}
+
+function readWholeDiscFile(name) {
+  const MAX_BYTES = 64 << 20;
+  for (let size = 1 << 20; size <= MAX_BYTES; size *= 4) {
+    const pointer = moduleInstance._malloc(size);
+    if (!pointer) throw new Error(`Unable to allocate ${size} bytes for ${name}`);
+    try {
+      const read = api.readDiscFile(name, 0, size, pointer);
+      // Filling the whole buffer may mean the file is longer: retry with a bigger one.
+      if (read < size) return read > 0 ? moduleInstance.HEAPU8.slice(pointer, pointer + read) : null;
+    } finally {
+      moduleInstance._free(pointer);
+    }
+  }
+  return null;
+}
+
+async function mountFile(file, wii = {}) {
   // A disc served over HTTP ranges (measurements, src/remote-disc.js) reads
   // through a Blob-like; the descriptor itself goes on to the plan worker.
   // Only from this machine, unless the harness hooks are on (remoteDiscAllowed).
@@ -5160,6 +5314,7 @@ async function mountFile(file) {
     }
     coreBoot.attempted = true;
     const _t_boot = performance.now();
+    prepareWiiConsole(fs, wii);
     coreBoot.accepted = Boolean(api.bootDisc(path));
     if (coreBoot.accepted) {
       rendererDiagnostics.activeVideoBackend = rendererDiagnostics.configuredVideoBackend || "unknown";
@@ -8718,10 +8873,34 @@ export function aotBootKind(bootKind, size) {
   if (bootKind === "disc") return size >= MIN_FULL_BOOT_BYTES ? "disc" : null;
   return bootKind === "dol" ? "dol" : null;
 }
+// Wii partitions are encrypted, so the planner and cache key read executables through the core.
+let aotWiiExecutables = null; // { generation, promise }
+function mountedWiiExecutables() {
+  if (aotDiscKind !== "disc" || !api?.getPlatform().startsWith("Wii")) return null;
+  if (aotWiiExecutables?.generation !== aotDiscGeneration) {
+    const read = (offset, length) => {
+      const { bytes } = readDiscRange(offset, length);
+      if (!bytes) throw new Error(`Wii disc read failed at 0x${offset.toString(16)}`);
+      return bytes;
+    };
+    aotWiiExecutables = { generation: aotDiscGeneration, promise: readDiscExecutables(read, { wii: true }) };
+  }
+  return aotWiiExecutables.promise;
+}
+
+async function readWiiDiscKey(executables) {
+  const { header, dol, fst } = await executables;
+  return fst ? canonicalDiscKey({ header, dol, fst }) : null;
+}
+
 function readMountedDiscKey() {
   if (!aotDiscKeyPromise) {
     const generation = aotDiscGeneration;
-    aotDiscKeyPromise = (aotDiscKind === "dol" ? readDolKeyFromFile : readDiscKeyFromFile)(asDiscBlob(aotDiscFile, { anyHost: harnessEnabled })).then(
+    const wiiExecutables = mountedWiiExecutables();
+    const key = wiiExecutables
+      ? readWiiDiscKey(wiiExecutables)
+      : (aotDiscKind === "dol" ? readDolKeyFromFile : readDiscKeyFromFile)(asDiscBlob(aotDiscFile, { anyHost: harnessEnabled }));
+    aotDiscKeyPromise = key.then(
       (key) => (generation === aotDiscGeneration ? (aotDiscKey = key) : null),
       () => null
     );
@@ -8800,7 +8979,6 @@ async function runAotCacheProbe({ modules = [], compilerVersion = "probe-1", fla
 let aotFirstLaunchEnabled = false;
 let aotFirstLaunch = null;
 const AOT_PROGRESS_SCHEMA = "wasm-dolphin.aot-progress.v1";
-const DOLPHIN_AOT_BOOT_BYTES = 192 << 20; // region modules retained before boot, at most
 // Test seams: the mounted file's key state as a mount sets it (the key then
 // read by readMountedDiscKey, by kind), and the plan worker's factory.
 export function setAotMountedFileForTest(file, kind = "disc") {
@@ -8883,7 +9061,7 @@ export async function prepareAotFirstLaunch(file, {
     return;
   }
   const generation = aotDiscGeneration;
-  const [{ coreAotKeyParts, coreAssembleOptions, coreRegionTranslator, createAotFirstLaunch, createRegionInstaller, discAwareYield, sharedYield, REGION_JSC_FUNCTION_CAP }, { OpfsPlanStore }, { AotProfileStore, blocksFromPcSamples, profileKey }, { planDiscInWorker }, { fileReader, planDisc, planDolFile }, { createProfileRecorder, guestPcAddress, startHotSampler }] =
+  const [{ coreAotKeyParts, coreAssembleOptions, coreRegionTranslator, createAotFirstLaunch, createRegionInstaller, discAwareYield, regionBootBytes, sharedYield, REGION_JSC_FUNCTION_CAP }, { OpfsPlanStore }, { AotProfileStore, blocksFromPcSamples, profileKey }, { planDiscInWorker }, { fileReader, planDisc, planDolFile }, { createProfileRecorder, guestPcAddress, startHotSampler }] =
     await Promise.all([import("./aot-orchestrator.js"), import("./aot-optimizer.js"), import("./aot-profile.js"), import("./aot-plan-worker.js"), import("./aot-recomp.js"), import("./aot-hot-sampler.js")]);
   const discKey = await readDiscKey();
   if (generation !== aotDiscGeneration) return;
@@ -8902,7 +9080,11 @@ export async function prepareAotFirstLaunch(file, {
   const opfs = translator ? await Promise.resolve(storageRoot()).catch(() => null) : null;
   // 0189 (on by default): the entry -> fragment section only in its mode
   // (bit 16 of the codegen mask, so its modules have their own keys).
-  const assembleOptions = core?.assemble && { ...core.assemble, fragmentEntries: ((keyParts?.codegenMask ?? 0) & (1 << 16)) !== 0 };
+  // Link stubs (bit 19) read the chaining cache (bit 18), so they need both.
+  const codegenMask = keyParts?.codegenMask ?? 0;
+  const linked = (codegenMask & (1 << 18)) !== 0 && (codegenMask & (1 << 19)) !== 0;
+  const assembleOptions = core?.assemble && { ...core.assemble, fragmentEntries: (codegenMask & (1 << 16)) !== 0,
+    link: linked ? core.assemble.link : null };
   const assemblerModule = translator && assembleOptions && typeof Worker === "function" ? await import("./aot-assembler-worker.js") : null;
   const aotAssemblerClient = assemblerModule && (aotAssemblerRequestedFlag ?? assemblerModule.aotAssemblerDefault(wasmEngineName))
     ? assemblerModule.createAotAssemblerClient({ options: assembleOptions,
@@ -8914,13 +9096,7 @@ export async function prepareAotFirstLaunch(file, {
     keyParts,
     translator,
     assembleOptions,
-    // Regions loaded back from the cache go through the compiler worker as
-    // those of a first launch do (precompileAotRegion): handed over at once,
-    // then every function called once in the background, so V8's lazy
-    // Liftoff code exists in the shared NativeModule before the CPU thread
-    // first runs it. Compiled here, by compileStreaming, they were never
-    // warmed: the CPU thread compiled each function on its first call (a
-    // warm launch lost ~0.3 s at the race's load, harness drop-meter).
+    // No warm-up for regions from the cache either; see precompileAotRegion.
     // Each region read back from the cache waits for the core's disc reads
     // to be quiet first (with the same budget as the translator, its own):
     // a warm boot's ~20 small reads per 50 ms each waited ~2 ms behind the
@@ -8930,8 +9106,7 @@ export async function prepareAotFirstLaunch(file, {
       ...identity, baseUrl: AOT_BASE_URL, cacheStorage,
       // one wait per round of the loader's 8 lanes (sharedYield), not 8
       beforeLoad: sharedYield(discAwareYield({ lastReadAt: () => lastDiscReadAt })),
-      onLoadReject: (key, error) => regionLinkFailures.record(key, error),
-      ...aotCacheCompileOptions()
+      onLoadReject: (key, error) => regionLinkFailures.record(key, error)
     }),
     planStore: opfs ? new OpfsPlanStore(opfs) : null,
     // Planning reads the DOL and RELs and runs discovery (about a second):
@@ -8940,9 +9115,11 @@ export async function prepareAotFirstLaunch(file, {
     buildPlan: async () => {
       const profile = opfs ? await new AotProfileStore(opfs).load(profileKey(discKey)).catch((error) => noteAotProfileReadFailure(error)) : null;
       aotPlanProfileForTest = profile;
-      if (aotPlannerWorkerForTest) return planDiscInWorker(file, { profile, kind, createWorker: aotPlannerWorkerForTest });
-      if (typeof Worker === "function") return planDiscInWorker(file, { profile, kind });
-      return kind === "dol" ? planDolFile(fileReader(file), file.size, { profile }) : planDisc(fileReader(file), { profile });
+      const executables = await mountedWiiExecutables();
+      if (aotPlannerWorkerForTest) return planDiscInWorker(file, { profile, kind, executables, createWorker: aotPlannerWorkerForTest });
+      if (typeof Worker === "function") return planDiscInWorker(file, { profile, kind, executables });
+      if (kind === "dol") return planDolFile(fileReader(file), file.size, { profile });
+      return planDisc(executables ? null : fileReader(file), { profile, executables });
     },
     compile: precompileAotRegion,
     // Queued once the module is also kept under its bytes' key: the CPU
@@ -8983,7 +9160,7 @@ export async function prepareAotFirstLaunch(file, {
       if (dolphinJitCacheMap.size < DOLPHIN_JIT_CACHE_MAX) dolphinJitCacheMap.set(key, mod);
     },
     maxBootModules: Math.max(0, DOLPHIN_JIT_CACHE_MAX - dolphinJitCacheMap.size),
-    maxBootBytes: DOLPHIN_AOT_BOOT_BYTES,
+    maxBootBytes: regionBootBytes(self.navigator?.deviceMemory),
     // The regions' assembly in a worker of its own (aot-assembler-worker.js):
     // 30-60 ms of JS each, which on this worker held back presents.
     ...(aotAssemblerClient ? { tuning: { assemble: (fragments) => aotAssemblerClient.assemble(fragments) }, disposeAssembler: () => aotAssemblerClient.terminate() } : {}),
@@ -9070,8 +9247,53 @@ export function startAotFirstLaunchAfterBoot(flow = aotFirstLaunch) {
     startAotProfileRecorder(flow, aotHotSampler);
     return flow.loadRest();
   }).catch(() => {}).then(() => {
-    if (aotFirstLaunch === flow) return flow.start({ resume: true, ifGeneration: generation });
+    if (aotFirstLaunch !== flow) return undefined;
+    void startAotLinkPoll(flow);
+    return flow.start({ resume: true, ifGeneration: generation });
   });
+}
+// The OS lists a REL module before relocating it, so a new list is used only once two polls agree.
+const AOT_LINK_POLL_MS = 2000;
+let aotLinkPoll = null;
+async function startAotLinkPoll(flow) {
+  clearInterval(aotLinkPoll);
+  const layout = harnessHeapLayout(moduleInstance);
+  if (!layout?.ramBase || !layout.ramSize) return;
+  const { readLinkedModules } = await import("./aot-rel.js");
+  const instance = moduleInstance;
+  // MEM1 starts at 0x80000000. Guest words are big-endian.
+  const read32 = (address) => {
+    const physical = (address - 0x80000000) >>> 0;
+    if (physical + 4 > layout.ramSize) return undefined;
+    const heap = instance.HEAPU8;
+    const at = layout.ramBase + physical;
+    return ((heap[at] << 24) | (heap[at + 1] << 16) | (heap[at + 2] << 8) | heap[at + 3]) >>> 0;
+  };
+  let placed = "";
+  let candidate = "";
+  let busy = false;
+  const poll = setInterval(async () => {
+    if (aotFirstLaunch !== flow || moduleInstance !== instance) {
+      clearInterval(poll);
+      return;
+    }
+    if (busy) return;
+    const linked = readLinkedModules(read32);
+    const signature = JSON.stringify(linked);
+    if (signature === placed) return;
+    if (signature !== candidate) {
+      candidate = signature;
+      return;
+    }
+    busy = true;
+    const result = await flow.linkModules(linked, read32);
+    busy = false;
+    // The plan is not ready: retry this list at the next poll.
+    if (result.pending) return;
+    placed = signature;
+    if (result.units) postStatus(`aot: ${result.modules} linked module(s), ${result.units} region modules (${result.cached} from the cache)`);
+  }, AOT_LINK_POLL_MS);
+  aotLinkPoll = poll;
 }
 // A save state loaded early in a first launch runs code the translation
 // reaches late (static order, ~25 modules/s): 1.4-2.3 s at 43-55 % after a
@@ -9253,7 +9475,7 @@ function newAotRegionInstaller(createRegionInstaller) {
       const r = await prepareAotRegion(module, region, aotFirstLaunch, { deferCompile: true }).catch(() => null);
       return r && { prepared: { module, p: r.prepared }, pending: r.pending };
     },
-    submit: ({ module, p }) => submitAotRegion(module, p)
+    submit: ({ module, p }) => submitAotRegionWithRoom(module, p)
   });
 }
 function queueAotRegionAfterBoot(module, region) {
@@ -9340,6 +9562,27 @@ async function prepareAotRegion(module, { key, bytes, entries, members, layout =
   const prepared = { key, generation: aotDiscGeneration, bytes, entries, members, layout, heapBases };
   return deferCompile ? { prepared, pending } : prepared;
 }
+// Cache loads outrun the CPU thread's installs and wasm memory never shrinks, so cap what is held.
+const AOT_HELD_REGION_BYTES_MAX = 32 << 20;
+const AOT_HELD_REGION_POLL_MS = 20;
+// The core keeps a large module until the emulator sleeps, which never happens below full speed.
+const AOT_HELD_REGION_STALL_MS = 100;
+// A module over the limit on its own waits until the core holds nothing.
+async function submitAotRegionWithRoom(module, prepared) {
+  const held = module?._DolphinWeb_AotHeldRegionBytes;
+  if (typeof held === "function") {
+    let bytes = held() >>> 0;
+    let lastDrop = performance.now();
+    while (bytes !== 0 && bytes + prepared.bytes.length > AOT_HELD_REGION_BYTES_MAX && performance.now() - lastDrop < AOT_HELD_REGION_STALL_MS) {
+      if (prepared.generation !== aotDiscGeneration) return;
+      await new Promise((resolve) => setTimeout(resolve, AOT_HELD_REGION_POLL_MS));
+      const now = held() >>> 0;
+      if (now < bytes) lastDrop = performance.now();
+      bytes = now;
+    }
+  }
+  submitAotRegion(module, prepared);
+}
 // Copies a prepared region into the core's heap and queues it (in order).
 function submitAotRegion(module, { key, generation, bytes, entries, members, layout, heapBases }) {
   if (generation !== aotDiscGeneration) return; // another disc since it was prepared
@@ -9361,6 +9604,10 @@ function submitAotRegion(module, { key, generation, bytes, entries, members, lay
   }
 }
 export const queueAotRegionForTest = queueAotRegion;
+export async function submitAotRegionWithRoomForTest(module, region, flow) {
+  const prepared = await prepareAotRegion(module, region, flow);
+  if (prepared) await submitAotRegionWithRoom(module, prepared);
+}
 export const regionLedgerForTest = (pcs) => harnessRegionLedger(pcs);
 export const regionMissTopForTest = (heap, m) => harnessRegionMissTop(heap, m);
 export const regionLedgerStaleForTest = (m) => harnessRegionLedgerStale(m);
@@ -9369,16 +9616,11 @@ export function setHarnessEnabledForTest(on) {
   if (harnessEnabled) harnessPresentRingOn();
   if (!harnessEnabled) aotRegionLedger.clear();
 }
-// A region module of the first launch: compiled off the CPU thread when the
-// compiler worker is on (?aotcompiler=1), kept alive under its key (without
-// a native module cache past the boot: compiled for its sections and
-// validation, not kept).
+// Not warmed up like JIT blocks: V8 would then keep Liftoff code for every function, used or not.
 export async function precompileAotRegion(key, bytes) {
   let module;
   try {
-    module = dolphinAotCompilerEnabled
-      ? (await getDolphinAotCompiler().compile(bytes, { deliver: DELIVER_BEFORE_WARM })).module
-      : await WebAssembly.compile(bytes);
+    module = await WebAssembly.compile(bytes);
   } catch (err) {
     regionLinkFailures.record(key, err);
     return { reason: compileFailureReason(err) };
@@ -9386,16 +9628,6 @@ export async function precompileAotRegion(key, bytes) {
   if (!keepModulesForNativeCache()) dolphinJitCopiesSkipped += 1;
   else if (dolphinJitCacheMap.size < DOLPHIN_JIT_CACHE_MAX) dolphinJitCacheMap.set(key, module);
   return { module };
-}
-// How the region cache compiles what it loads back (openAotCache options).
-// With the compiler worker, and only where V8 keeps a native module cache:
-// through that worker, handed over at once and every function then called
-// once in the background, as the first launch's regions are; elsewhere
-// (JSC, SpiderMonkey) the module would be dropped and the CPU thread compile
-// the bytes itself, the warm-up lost (an iPhone under its memory cap).
-export function aotCacheCompileOptions() {
-  if (!dolphinAotCompilerEnabled || !nativeModuleCache(wasmEngineName)) return {};
-  return { compile: (bytes) => compileDolphinJitModuleOffThread(bytes, DELIVER_BEFORE_WARM, true), compileStreaming: null };
 }
 // P5 (plan piste 3): cached and requested modules are compiled in a
 // dedicated worker that also runs every entry point once on scratch memory, so
@@ -9737,9 +9969,18 @@ function handleDolphinJitPthreadBarrierAckEvent(event) {
   handleDolphinJitPthreadBarrierAck(event, event.currentTarget);
 }
 
+// The browser build has no Wii Menu, so these requests go to the embedding page.
+const HOST_REQUESTS = new Map([["dolphin-return-to-menu", "menu"], ["dolphin-reset", "reset"]]);
+
+function handleHostRequest(event) {
+  const request = HOST_REQUESTS.get(event.data?.type);
+  if (request) self.postMessage({ type: "hostRequest", request });
+}
+
 function ensureDolphinJitPthreadListeners(worker) {
   if (!dolphinJitPthreadBarrierListeners.has(worker)) {
     worker.addEventListener("message", handleDolphinJitPthreadBarrierAckEvent);
+    worker.addEventListener("message", handleHostRequest);
     dolphinJitPthreadBarrierListeners.add(worker);
   }
   if (!dolphinJitPthreadCompileListeners.has(worker)) {
@@ -17333,6 +17574,12 @@ function resolvePipeline(pipelineId, colorFmt, depthFmt, dbg, revZ, samplingKey 
     vsModule: webGpuObjects.shaders.get(tpl.vsId), fsModule: webGpuObjects.shaders.get(tpl.fsId)
   }) ?? null;
   const prewarmed = prewarmEntry ? pipelinePrewarm.take(prewarmEntry.key) : null;
+  // Compiling in place stalls presentation, so draws are skipped until the pipeline is ready.
+  // Utility pipelines have no vertex buffers and compile in place: skipping one shows a stale copy.
+  if (!prewarmed && wgpuAsyncPipelinesEnabled && d.vertex.buffers?.length) {
+    compilePipelineInBackground(key, d, prewarmEntry);
+    return null;
+  }
   try {
     renderGpu.device.pushErrorScope("validation");
     const createdAt = dropSampler?.running && !prewarmed ? performance.now() : 0;
@@ -17369,6 +17616,25 @@ function resolvePipeline(pipelineId, colorFmt, depthFmt, dbg, revZ, samplingKey 
   }
   webGpuObjects.pipeVar.set(key, pipe);
   return pipe;
+}
+
+// The variant stays null until it is ready, so its draws are dropped meanwhile.
+function compilePipelineInBackground(key, desc, prewarmEntry) {
+  const device = renderGpu.device;
+  webGpuObjects.pipeVar.set(key, null);
+  wgpuAsyncPipelineStats.started += 1;
+  device.createRenderPipelineAsync(desc).then((pipe) => {
+    // The device was lost while compiling, and this pipeline belongs to the old one.
+    if (renderGpu?.device !== device) return;
+    webGpuObjects.pipeVar.set(key, pipe);
+    wgpuAsyncPipelineStats.ready += 1;
+    webGpuPcfg.ok += 1;
+    pipelinePrewarm?.record(prewarmEntry);
+  }, (error) => {
+    wgpuAsyncPipelineStats.failed += 1;
+    webGpuPcfg.fail += 1;
+    recordRendererError("validation", error?.message || String(error));
+  });
 }
 
 // Day-28: build a real GPUShaderModule from a WGSL blob in the shared

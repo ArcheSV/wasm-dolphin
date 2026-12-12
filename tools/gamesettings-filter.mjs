@@ -3,7 +3,7 @@
 //
 // Dolphin's per-game settings for the core build (patch 0097). The web build
 // embedded only Data/Sys/Wii, so GameConfigLoader never found a game's INI and
-// no per-game setting applied. This keeps the GameCube discs' files
+// no per-game setting applied. This keeps the GameCube and Wii discs' files
 // (allowlist.discIds) and, in them, only the keys tools/gamesettings-allowlist.json
 // lists, then writes the result where the core embeds it
 // (--embed-file <dir>@/dolphin-sys/GameSettings).

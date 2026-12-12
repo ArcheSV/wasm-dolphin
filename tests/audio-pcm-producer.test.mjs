@@ -424,7 +424,11 @@ test("plumbing: ?audiorate and ?audioratemax reach the producer", async () => {
   assert.equal(audio.match(/rateMaxPpm: this\.workletRateMaxPpm/g).length, 3);
   assert.match(adapter, /rateMaxPpm: Number\(rateMaxPpm\) \|\| AUDIO_PCM_MAX_RATE_PPM,/);
   assert.match(worker, /rateMaxPpm: Number\(payload\.rateMaxPpm\) \|\| undefined,/);
-  assert.match(adapter, /async configureAudioWorklet\(\{ enabled, muted, sab, targetFrames, rateControl = false, rateMaxPpm = AUDIO_PCM_MAX_RATE_PPM, ringLowMs = null \}\)/);
+  assert.match(adapter, /async configureAudioWorklet\(\{ enabled, muted, sab, targetFrames, rateControl = false, rateMaxPpm = AUDIO_PCM_MAX_RATE_PPM, ringLowMs = null, stretch = false \}\)/);
+  // ?audiostretch=0 travels the same way
+  assert.equal(audio.match(/stretch: this\.workletStretch/g).length, 3);
+  assert.match(adapter, /stretch: Boolean\(stretch\),/);
+  assert.match(worker, /stretch: Boolean\(payload\.stretch\),/);
   assert.match(adapter, /rateControl: Boolean\(rateControl\),/);
   assert.match(worker, /rateControl: Boolean\(payload\.rateControl\),\n\s+rateMaxPpm: Number\(payload\.rateMaxPpm\) \|\| undefined,/);
   assert.doesNotMatch(worker, /mixerCapMs/);

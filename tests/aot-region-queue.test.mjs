@@ -98,3 +98,25 @@ test("sharedYield: concurrent callers share one wait", async () => {
   await y();
   assert.equal(calls, 2);
 });
+
+test("the installer waits for a submit before the next one", async () => {
+  const { createRegionInstaller } = await import("../src/aot-orchestrator.js");
+  const log = [];
+  let release;
+  const room = new Promise((resolve) => { release = resolve; });
+  const inst = createRegionInstaller({
+    current: () => 1,
+    prepare: async (r) => ({ prepared: r }),
+    submit: async (r) => {
+      if (r === "a") await room;
+      log.push(r);
+    }
+  });
+  inst.push("a");
+  inst.push("b");
+  for (let i = 0; i < 10; i += 1) await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(log, [], "b waits behind a");
+  release();
+  await inst.idle;
+  assert.deepEqual(log, ["a", "b"]);
+});

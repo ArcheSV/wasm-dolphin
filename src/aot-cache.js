@@ -46,8 +46,7 @@ const MAX_DOL_BYTES = 32 << 20;
 const MAX_FST_BYTES = 16 << 20;
 
 // The disc key of a raw GameCube image (canonicalDiscKey), read in three
-// slices of the File. Null for anything else (compressed containers, Wii):
-// those discs simply get no AOT cache.
+// slices of the File. Null for anything else; Wii discs are keyed through the core.
 export async function readDiscKeyFromFile(file) {
   if (!file || typeof file.slice !== "function" || file.size < 0x440) return null;
   const read = async (offset, length) => new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());

@@ -8,9 +8,11 @@ export const AOT_PLANNER_WORKER_NAME = "salon-aot-planner";
 
 // file: the user's disc (a File, cloned to the worker without copying its bytes).
 // kind "dol": a booted .dol, no disc (planDolFile).
+// executables: those of a Wii disc, already read through the core (planDisc).
 export function planDiscInWorker(file, {
   profile = null,
   kind = "disc",
+  executables = null,
   createWorker = () => new Worker(new URL("./aot-plan-worker.js", import.meta.url), { type: "module", name: AOT_PLANNER_WORKER_NAME }),
   timeoutMs = 120_000
 } = {}) {
@@ -36,7 +38,7 @@ export function planDiscInWorker(file, {
     }
     worker.onmessage = (e) => (e.data?.ok ? finish(null, e.data.plan) : finish(new Error(e.data?.message || "aot planner failed")));
     worker.onerror = (e) => finish(new Error(e?.message || "aot planner failed to load"));
-    worker.postMessage({ file, profile, kind });
+    worker.postMessage({ file: executables ? null : file, profile, kind, executables });
   });
 }
 
@@ -44,9 +46,10 @@ export function installAotPlannerWorker(scope) {
   scope.onmessage = async (e) => {
     try {
       const profile = e.data.profile ?? null;
+      const { executables = null } = e.data;
       const plan = e.data.kind === "dol"
         ? await planDolFile(fileReader(e.data.file), e.data.file.size, { profile })
-        : await planDisc(fileReader(e.data.file), { profile });
+        : await planDisc(executables ? null : fileReader(e.data.file), { profile, executables });
       scope.postMessage({ ok: true, plan });
     } catch (error) {
       scope.postMessage({ ok: false, message: String(error?.message || error) });

@@ -1,0 +1,2463 @@
+diff --git a/Source/Core/Core/HW/Memmap.cpp b/Source/Core/Core/HW/Memmap.cpp
+--- a/Source/Core/Core/HW/Memmap.cpp
++++ b/Source/Core/Core/HW/Memmap.cpp
+@@ -95,7 +95,12 @@ namespace
+ // other threads allocated at boot. Code generated for one address (block JIT
+ // cache, regions) then missed on the next launch. In .bss: zero at
+ // instantiation, the same address on every launch, no copy.
+-alignas(65536) u8 s_static_ram[0x02000000];
++// MEM2 sits as far from RAM as on the console, so the JIT reaches both at
++// RAM base + (address & 0x3fffffff).
++constexpr u32 STATIC_RAM_SIZE = 0x02000000;
++constexpr u32 STATIC_EXRAM_OFFSET = 0x10000000;
++constexpr u32 STATIC_EXRAM_SIZE = 0x04000000;
++alignas(65536) u8 s_static_ram_and_exram[STATIC_EXRAM_OFFSET + STATIC_EXRAM_SIZE];
+ alignas(65536) u8 s_static_l1_cache[0x00040000];
+ alignas(65536) u8 s_static_fake_vmem[0x02000000];
+ // Zero until a boot used them: the first boot's Clear() would only touch
+@@ -103,10 +108,13 @@ alignas(65536) u8 s_static_fake_vmem[0x02000000];
+ bool s_static_views_used = false;
+ 
+ // The static array for a GameCube region of this size, or null.
+-u8* StaticView(u8** out_pointer, u8* const* ram, u8* const* l1, u8* const* fake_vmem, u32 size)
++u8* StaticView(u8** out_pointer, u8* const* ram, u8* const* l1, u8* const* fake_vmem,
++               u8* const* exram, u32 size)
+ {
+-  if (out_pointer == ram && size == sizeof(s_static_ram))
+-    return s_static_ram;
++  if (out_pointer == exram && size == STATIC_EXRAM_SIZE)
++    return s_static_ram_and_exram + STATIC_EXRAM_OFFSET;
++  if (out_pointer == ram && size == STATIC_RAM_SIZE)
++    return s_static_ram_and_exram;
+   if (out_pointer == l1 && size == sizeof(s_static_l1_cache))
+     return s_static_l1_cache;
+   if (out_pointer == fake_vmem && size == sizeof(s_static_fake_vmem))
+@@ -167,13 +175,12 @@ void MemoryManager::Init()
+     mem_size += region.size;
+   }
+ #ifdef __EMSCRIPTEN__
+-  // GameCube with the retail RAM size: the static views (patch 0106). Wii,
+-  // or a RAM size override, keep MemArena.
+-  m_static_views = !wii;
++  // A RAM size override does not fit the static views and keeps MemArena.
++  m_static_views = true;
+   for (const PhysicalMemoryRegion& region : m_physical_regions)
+   {
+     if (region.active &&
+-        !StaticView(region.out_pointer, &m_ram, &m_l1_cache, &m_fake_vmem, region.size))
++        !StaticView(region.out_pointer, &m_ram, &m_l1_cache, &m_fake_vmem, &m_exram, region.size))
+     {
+       m_static_views = false;
+     }
+@@ -195,7 +202,7 @@ void MemoryManager::Init()
+ #ifdef __EMSCRIPTEN__
+     if (m_static_views)
+       *region.out_pointer =
+-          StaticView(region.out_pointer, &m_ram, &m_l1_cache, &m_fake_vmem, region.size);
++          StaticView(region.out_pointer, &m_ram, &m_l1_cache, &m_fake_vmem, &m_exram, region.size);
+     else
+ #endif
+       *region.out_pointer = (u8*)m_arena.CreateView(region.shm_position, region.size);
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -425,6 +425,8 @@ constexpr u32 DOLPHIN_WEB_DISABLE_INLINE_FMA = 1u << 26;  // 24 and 25: clear-re
+ // 0087: ps_sum0/1, ps_neg/mr/nabs/abs, fres and ps_res emitted in the block
+ // (on by default; the bit sends them back to the interpreter).
+ constexpr u32 DOLPHIN_WEB_DISABLE_NATIVE_PS = 1u << 29;
++// Sends MEM2 accesses through the MMU helper instead of the direct accessors.
++constexpr u32 DOLPHIN_WEB_DISABLE_DIRECT_MEM2 = 1u << 30;
+ // 0183: ENABLE polarity (default-off; ?regionmtmsr=1). A region goes on past
+ // a mtmsr that changes no MSR bit but EE (interrupts off and back on): the
+ // block guards the other bits at run time and leaves as before when one
+@@ -449,6 +451,13 @@ constexpr u32 DOLPHIN_WEB_ENABLE_REGION_CHAIN_CACHE = 1u << 18;
+ // when the region is dropped. Its modules carry the entry -> fragment section
+ // (src/aot-region-module.js), so they have their own cache keys.
+ constexpr u32 DOLPHIN_WEB_ENABLE_REGION_FRAGMENT_HANDLES = 1u << 16;
++// On by default (?regionbranches=0 turns it off): blocks branch straight to the next one
++// instead of comparing pc, and a block that branches to itself becomes a wasm loop.
++constexpr u32 DOLPHIN_WEB_ENABLE_REGION_DIRECT_BRANCHES = 1u << 23;
++// Debug (?disable=1): traps when a GPR local kept between blocks differs from the state.
++constexpr u32 DOLPHIN_WEB_DEBUG_REGION_VERIFY_KEPT_GPRS = 1u << 0;
++// Debug (?disable=2): blocks count their runs in RegionBlockProfile.
++constexpr u32 DOLPHIN_WEB_DEBUG_REGION_BLOCK_PROFILE = 1u << 1;
+ constexpr u32 REGSHAPE_X64_GPR_CAP = 4;
+ // §28ce burst smearing: when ENABLED (gate bit CLEARED), TryWriteWasmBlock
+ // returns false (falls to interpret) once this many compiles OR this much
+@@ -462,6 +471,9 @@ constexpr u32 COMPILE_THROTTLE_MAX_US_PER_SLICE = 5000;
+ // with its own mask, never the CPU thread's.
+ thread_local bool t_disable_mask_override = false;
+ thread_local u32 t_disable_mask = 0;
++// Cache-key-only bits from DolphinWeb_AotKeyParts; the translator masks them out.
++constexpr u32 AOT_KEY_FPRF = 1u << 31;
++constexpr u32 AOT_KEY_FUSED_MADD = 1u << 2;
+ inline u32 DolphinWebDisableMask()
+ {
+   return t_disable_mask_override ? t_disable_mask :
+@@ -1415,6 +1427,27 @@ u32 DecodeMtsprIndex(UGeckoInstruction inst)
+   return (inst.SPRU << 5) | (inst.SPRL & 0x1f);
+ }
+ 
++// Most stores that miss the direct paths go to the gather pipe, so it is checked first.
++// The effective address is enough: no wasm code runs with the MMU on.
++template <std::unsigned_integral T>
++static void StoreOutsideRam(u32 address, T value)
++{
++  constexpr u32 GATHER_PIPE_ADDRESS = 0xC0000000 | GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS;
++  auto& system = Core::System::GetInstance();
++  if ((address & 0xFFFFF000) != GATHER_PIPE_ADDRESS || !system.GetPPCState().msr.DR)
++  {
++    system.GetMMU().Write<T>(value, address);
++    return;
++  }
++  auto& fifo = system.GetGPFifo();
++  if constexpr (sizeof(T) == sizeof(u8))
++    fifo.Write8(value);
++  else if constexpr (sizeof(T) == sizeof(u16))
++    fifo.Write16(value);
++  else
++    fifo.Write32(value);
++}
++
+ extern "C" u32 DolphinWeb_CachedInterpreterReadU32(int state_ptr, u32 address)
+ {
+   (void)state_ptr;
+@@ -1426,7 +1459,7 @@ extern "C" u32 DolphinWeb_CachedInterpreterReadU32(int state_ptr, u32 address)
+ extern "C" void DolphinWeb_CachedInterpreterWriteU32(int state_ptr, u32 address, u32 value)
+ {
+   (void)state_ptr;
+-  Core::System::GetInstance().GetMMU().Write<u32>(value, address);
++  StoreOutsideRam<u32>(address, value);
+   CountSlowMemAccess(kIntStore);
+ }
+ 
+@@ -1441,7 +1474,7 @@ extern "C" u32 DolphinWeb_CachedInterpreterReadU8(int state_ptr, u32 address)
+ extern "C" void DolphinWeb_CachedInterpreterWriteU8(int state_ptr, u32 address, u32 value)
+ {
+   (void)state_ptr;
+-  Core::System::GetInstance().GetMMU().Write<u8>(value, address);
++  StoreOutsideRam<u8>(address, static_cast<u8>(value));
+   CountSlowMemAccess(kIntStore);
+ }
+ 
+@@ -1456,7 +1489,7 @@ extern "C" u32 DolphinWeb_CachedInterpreterReadU16(int state_ptr, u32 address)
+ extern "C" void DolphinWeb_CachedInterpreterWriteU16(int state_ptr, u32 address, u32 value)
+ {
+   (void)state_ptr;
+-  Core::System::GetInstance().GetMMU().Write<u16>(value, address);
++  StoreOutsideRam<u16>(address, static_cast<u16>(value));
+   CountSlowMemAccess(kIntStore);
+ }
+ 
+@@ -1526,8 +1559,7 @@ extern "C" int DolphinWeb_CachedInterpreterStfs(int state_ptr, u32 address, u32
+   }
+   else
+   {
+-    Core::System::GetInstance().GetMMU().Write<u32>(ConvertToSingle(ppc_state.ps[fs].PS0AsU64()),
+-                                                    address);
++    StoreOutsideRam<u32>(address, ConvertToSingle(ppc_state.ps[fs].PS0AsU64()));
+     CountSlowMemAccess(kFpStore);
+   }
+ 
+@@ -1868,17 +1900,47 @@ extern "C" double DolphinWeb_CachedInterpreterFma(double a, double c, double b,
+   }
+ }
+ 
++// `extra` of a dcbx that heads a flush loop (dcbx; addi rB, rB, 32; bdnz, or addic. with
++// a counter and bgt): bit 31, cycles per pass in bits 0-7, the counter GPR in bits 8-12
++// and bit 13 for the addic. form.
++constexpr u32 SYSTEM_DCBX_LOOP = 1u << 31;
++constexpr u32 SYSTEM_DCBX_LOOP_COUNTED = 1u << 13;
++
+ extern "C" int DolphinWeb_CachedInterpreterSystem(int state_ptr, u32 inst_hex, u32 current_pc,
+-                                                   u32 downcount, u32 unused)
++                                                   u32 downcount, u32 extra)
+ {
+   ++s_wasm_system_call_count;
+-  (void)unused;
+   auto& system = Core::System::GetInstance();
+   auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
+       static_cast<std::uintptr_t>(state_ptr));
+   const UGeckoInstruction inst{inst_hex};
+   ++s_wasm_system_key_counts[(inst.OPCD << 10) | inst.SUBOP10];
+ 
++  if (inst.OPCD == 17)  // sc, from region code
++  {
++    // Runs the handler with the interpreter, since games use sc as a frequent write barrier.
++    // Returns 0 if it came back past the sc in the same mode, 1 to leave it to the CPU loop.
++    constexpr u32 SYSTEM_CALL_HANDLER_STEPS = 16;
++    const u32 msr = ppc_state.msr.Hex;
++    const u32 back = current_pc + 4;
++    ppc_state.pc = current_pc;
++    ppc_state.npc = back;
++    ppc_state.Exceptions |= EXCEPTION_SYSCALL;
++    system.GetPowerPC().CheckExceptions();
++    auto& interpreter = system.GetInterpreter();
++    for (u32 step = 0; step < SYSTEM_CALL_HANDLER_STEPS && ppc_state.pc != back &&
++                       ppc_state.Exceptions == 0;
++         ++step)
++    {
++      ppc_state.downcount -= interpreter.SingleStepInner();
++    }
++    if (ppc_state.pc == back && ppc_state.msr.Hex == msr && ppc_state.Exceptions == 0)
++      return 0;
++    ppc_state.downcount -= downcount;  // the block's cycles up to the sc, included
++    ++s_wasm_helper_halt_count;
++    return 1;
++  }
++
+   if (inst.OPCD == 46 || inst.OPCD == 47)
+   {
+     u32 address = inst.RA ? (ppc_state.gpr[inst.RA] + u32(inst.SIMM_16)) : u32(inst.SIMM_16);
+@@ -2010,6 +2072,41 @@ extern "C" int DolphinWeb_CachedInterpreterSystem(int state_ptr, u32 inst_hex, u
+       break;
+     }
+ 
++    if (!ppc_state.m_enable_dcache && (extra & SYSTEM_DCBX_LOOP) != 0)
++    {
++      // All passes but the last in one go, as FastDcbxLoop does; the last one runs normally.
++      const u32 cycles_per_pass = extra & 0xff;
++      u32 extra_passes = 0;
++      if (ppc_state.downcount > 0 && cycles_per_pass != 0)
++      {
++        const u32 by_cycles = static_cast<u32>(ppc_state.downcount) / cycles_per_pass;
++        if ((extra & SYSTEM_DCBX_LOOP_COUNTED) != 0)
++        {
++          const u32 remaining = ppc_state.gpr[(extra >> 8) & 31];
++          extra_passes = std::min(by_cycles, static_cast<s32>(remaining) > 0 ? (remaining - 1) / 32 : 0u);
++        }
++        else
++        {
++          extra_passes = std::min(by_cycles, ppc_state.spr[SPR_CTR] - 1);
++        }
++      }
++      const u32 lines = extra_passes + 1;
++      if (s_wasm_jit_enabled && lines <= LARGE_DCBX_DATA_FLUSH_SKIP_LINES)
++        system.GetJitInterface().InvalidateICacheLines(address, lines);
++      if (extra_passes != 0)
++      {
++        const u32 cycles = extra_passes * cycles_per_pass;
++        ppc_state.gpr[inst.RB] += extra_passes * 32;
++        if ((extra & SYSTEM_DCBX_LOOP_COUNTED) != 0)
++          ppc_state.gpr[(extra >> 8) & 31] -= extra_passes * 32;
++        else
++          ppc_state.spr[SPR_CTR] -= extra_passes;
++        ppc_state.downcount -= static_cast<int>(cycles);
++        UpdatePerformanceMonitorIfNeeded(cycles, extra_passes, 0, ppc_state);
++      }
++      break;
++    }
++
+     if (!ppc_state.m_enable_dcache)
+     {
+       system.GetJitInterface().InvalidateICacheLine(address);
+@@ -2256,6 +2353,15 @@ struct WasmFragmentRelocs
+   std::vector<Reloc> relocs;
+   std::vector<u8> code;  // the function body (locals, expression, end) once built
+   u32 cycles = 0;        // what the block's RunWasmBlock would take from downcount
++  std::size_t prologue_end = 0;  // offset in code where the GPR loads end
++  u32 present_gprs = 0;          // GPRs held in locals, one bit each
++  // Calls a helper that can write GPRs other than the outputs of its op.
++  bool writes_any_gpr = false;
++  // A fragment sets want_split. If the block closes with a bc, it then leaves the test in
++  // WASM_SPLIT_TEST_LOCAL instead of writing npc, and split_taken is the bc's target.
++  bool want_split = false;
++  bool split = false;
++  u32 split_taken = 0;
+ };
+ thread_local WasmFragmentRelocs* s_wasm_fragment_relocs = nullptr;
+ 
+@@ -2327,6 +2433,8 @@ constexpr u32 WASM_FRAME_FP_OFF_LOCAL = 64;
+ // 0183: the MSR before a guarded mtmsr block (DOLPHIN_WEB_ENABLE_REGION_MTMSR_EE),
+ // declared only by a fragment that holds one.
+ constexpr u32 WASM_FRAME_MSR_LOCAL = 65;
++// Test of a block's closing bc. Shares a scratch local that is free between blocks.
++constexpr u32 WASM_SPLIT_TEST_LOCAL = 3;
+ struct FragmentFrame
+ {
+   bool active = false;
+@@ -2387,7 +2495,10 @@ void EmitCallImport(std::vector<u8>& body, u32 index)
+   // regsOut, checked before each op). Any other import, `system`, the HLE
+   // calls and any added later, may write any GPR.
+   if (!ImportKeepsGprs(WASM_IMPORT_NAMES[index]))
++  {
+     t_fused_cr.valid = false;
++    s_wasm_fragment_relocs->writes_any_gpr = true;
++  }
+   s_wasm_fragment_relocs->relocs.push_back({body.size(), WASM_IMPORT_NAMES[index]});
+   EmitPaddedU32Leb(body, 0);
+   if (frame)
+@@ -3242,7 +3353,8 @@ void EmitMcrf(std::vector<u8>& body, const WasmStateLayout& layout, UGeckoInstru
+   EmitStoreCrFieldFromPpcLocal(body, layout, inst.CRFD, 2);
+ }
+ 
+-void EmitSystemCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount);
++void EmitSystemCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount,
++                    u32 extra = 0);
+ 
+ void EmitMfmsr(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAnalyst::CodeOp& op,
+                u32 downcount)
+@@ -3365,12 +3477,26 @@ void EmitRfi(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAnal
+   body.push_back(0x0b);
+ }
+ 
+-void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
+-                           const PPCAnalyst::CodeOp& op)
++u32 ConditionalBranchTarget(const PPCAnalyst::CodeOp& op)
++{
++  const UGeckoInstruction inst = op.inst;
++  const u32 displacement = static_cast<u32>(static_cast<s32>(static_cast<s16>(inst.BD << 2)));
++  return inst.AA_2 ? displacement : op.address + displacement;
++}
++
++// True for a conditional bc that does not link.
++bool IsSplittableBranch(const PPCAnalyst::CodeOp& op)
++{
++  const UGeckoInstruction inst = op.inst;
++  return inst.OPCD == 16 && !inst.LK_2 && (inst.BO & 0x14) != 0x14;
++}
++
++// Leaves 1 on the stack if the branch is taken. Decrements CTR when the bc does.
++void EmitConditionalBranchTest(std::vector<u8>& body, const WasmStateLayout& layout,
++                               const PPCAnalyst::CodeOp& op)
+ {
+   const UGeckoInstruction inst = op.inst;
+   const u32 ctr_offset = SprOffset(layout, SPR_CTR);
+-  const u32 lr_offset = SprOffset(layout, SPR_LR);
+ 
+   if ((inst.BO & BO_DONT_DECREMENT_FLAG) == 0)
+   {
+@@ -3412,6 +3538,58 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
+   }
+ 
+   body.push_back(0x71);
++}
++
++// Leaves any non-zero value if taken. Not normalised to 0 or 1, so V8 can use the flags.
++void EmitSplitBranchTest(std::vector<u8>& body, const WasmStateLayout& layout,
++                         const PPCAnalyst::CodeOp& op)
++{
++  const UGeckoInstruction inst = op.inst;
++  const u32 ctr_offset = SprOffset(layout, SPR_CTR);
++  const bool counts = (inst.BO & BO_DONT_DECREMENT_FLAG) == 0;
++  const bool tests_cr = ((inst.BO >> 4) & 1) == 0;
++
++  if (counts)
++  {
++    // Keep the new CTR in a local: V8 does not forward the store to a later load.
++    EmitStateStoreU32Prefix(body);
++    EmitStateLoadU32(body, ctr_offset);
++    EmitI32Const(body, 1);
++    body.push_back(0x6b);  // i32.sub
++    body.push_back(0x22);  // local.tee
++    EmitU32Leb(body, 2);
++    EmitStateStoreU32Suffix(body, ctr_offset);
++    EmitLocalGet(body, 2);
++    if ((inst.BO >> 1) & 1)
++    {
++      body.push_back(0x45);  // i32.eqz: taken when CTR reached 0
++    }
++    else if (tests_cr)
++    {
++      EmitI32Const(body, 0);
++      body.push_back(0x47);  // i32.ne: a 0 or 1, to and with the CR bit
++    }
++  }
++  if (tests_cr)
++  {
++    if (t_fused_cr.valid && t_fused_cr.field == inst.BI >> 2 && (inst.BI & 3) != 3)
++      EmitFusedCrBit(body, layout, t_fused_cr, inst.BI);
++    else
++      EmitCrBit(body, layout, inst.BI);
++    if (((inst.BO >> 3) & 1) == 0)
++      body.push_back(0x45);  // i32.eqz: taken when the bit is clear
++  }
++  if (counts && tests_cr)
++    body.push_back(0x71);  // i32.and
++}
++
++void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
++                           const PPCAnalyst::CodeOp& op)
++{
++  const UGeckoInstruction inst = op.inst;
++  const u32 lr_offset = SprOffset(layout, SPR_LR);
++
++  EmitConditionalBranchTest(body, layout, op);
+   body.push_back(0x04);
+   body.push_back(0x40);
+ 
+@@ -3422,10 +3600,8 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
+     EmitStateStoreU32Suffix(body, lr_offset);
+   }
+ 
+-  const u32 displacement = static_cast<u32>(static_cast<s32>(static_cast<s16>(inst.BD << 2)));
+-  const u32 destination = inst.AA_2 ? displacement : op.address + displacement;
+   EmitStateStoreU32Prefix(body);
+-  EmitI32Const(body, destination);
++  EmitI32Const(body, ConditionalBranchTarget(op));
+   EmitStateStoreU32Suffix(body, layout.npc_offset);
+ 
+   body.push_back(0x05);
+@@ -3559,6 +3735,63 @@ void EmitSetEffectiveAddressXLocal(std::vector<u8>& body, const WasmStateLayout&
+   EmitLocalSet(body, 1);
+ }
+ 
++// MEM2 at 0x10000000 past RAM (Memmap.cpp). Zero on GameCube, which keeps its cache keys.
++constexpr u32 WASM_MEM2_VIEW_OFFSET = 0x10000000;
++
++struct WasmMem2
++{
++  u32 size_real = 0;
++  u32 delta = 0;  // EXRAM - RAM - WASM_MEM2_VIEW_OFFSET
++};
++
++WasmMem2 CurrentWasmMem2()
++{
++  auto& system = Core::System::GetInstance();
++  auto& memory = system.GetMemory();
++  if (!system.IsWii() || !memory.GetEXRAM() || !memory.GetRAM() ||
++      (DolphinWebDisableMask() & DOLPHIN_WEB_DISABLE_DIRECT_MEM2) != 0)
++  {
++    return {};
++  }
++  return {memory.GetExRamSizeReal(),
++          static_cast<u32>(reinterpret_cast<std::uintptr_t>(memory.GetEXRAM())) -
++              static_cast<u32>(reinterpret_cast<std::uintptr_t>(memory.GetRAM())) -
++              WASM_MEM2_VIEW_OFFSET};
++}
++
++void EmitMem1ViewOffset(std::vector<u8>& body);
++
++// [i32 in MEM1] -> [i32 in MEM1 or MEM2] for the address in local 1.
++void EmitOrMem2Range(std::vector<u8>& body, u32 bytes)
++{
++  const WasmMem2 mem2 = CurrentWasmMem2();
++  if (mem2.size_real == 0)
++    return;
++  EmitLocalGet(body, 1);
++  EmitMem1ViewOffset(body);
++  EmitI32Const(body, WASM_MEM2_VIEW_OFFSET);
++  body.push_back(0x6b);  // i32.sub: below MEM2 this wraps and fails the compare
++  EmitI32Const(body, mem2.size_real - bytes);
++  body.push_back(0x4d);  // i32.le_u
++  body.push_back(0x72);  // i32.or
++}
++
++// [i32 RAM base + view offset] -> host address; nothing to add when the delta is 0.
++template <typename EmitOffset>
++void EmitMem2Rebase(std::vector<u8>& body, EmitOffset emit_offset)
++{
++  const WasmMem2 mem2 = CurrentWasmMem2();
++  if (mem2.size_real == 0 || mem2.delta == 0)
++    return;
++  EmitI32Const(body, 0);
++  EmitI32Const(body, mem2.delta);
++  emit_offset();
++  EmitI32Const(body, WASM_MEM2_VIEW_OFFSET);
++  body.push_back(0x49);  // i32.lt_u
++  body.push_back(0x1b);  // select: 0 in MEM1, the MEM2 distance otherwise
++  body.push_back(0x6a);  // i32.add
++}
++
+ // [i32 address] -> [i32 offset]: the MEM1 offset of an address in the
+ // 0x80000000 (cached) or 0xC0000000 (uncached) view, the only ones the
+ // standard BATs map; any other address yields a value >= 0x3fffffff, so the
+@@ -3578,6 +3811,7 @@ void EmitIsMem1Address(std::vector<u8>& body, const WasmStateLayout& layout)
+   EmitMem1ViewOffset(body);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u32));
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, sizeof(u32));
+ }
+ 
+ void EmitIsMem1AddressForSize(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes)
+@@ -3586,6 +3820,7 @@ void EmitIsMem1AddressForSize(std::vector<u8>& body, const WasmStateLayout& layo
+   EmitMem1ViewOffset(body);
+   EmitI32Const(body, layout.ram_size_real - bytes);
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, bytes);
+ }
+ 
+ void EmitIsL1CacheAddressForSize(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes)
+@@ -3630,6 +3865,7 @@ void EmitRamAddress(std::vector<u8>& body, const WasmStateLayout& layout)
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitRamOffset(body);
+   body.push_back(0x6a);
++  EmitMem2Rebase(body, [&] { EmitRamOffset(body); });
+ }
+ 
+ void EmitL1Address(std::vector<u8>& body, const WasmStateLayout& layout)
+@@ -3860,12 +4096,14 @@ void EmitReadU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+   EmitU32Leb(body, 3);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u32));
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, sizeof(u32));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x7f);
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitLocalGet(body, 3);
+   body.push_back(0x6a);
++  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
+   body.push_back(0x28);
+   body.push_back(0x00);
+   EmitU32Leb(body, 0);
+@@ -3886,12 +4124,14 @@ void EmitReadU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+   EmitU32Leb(body, 3);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u8));
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, sizeof(u8));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x7f);
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitLocalGet(body, 3);
+   body.push_back(0x6a);
++  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
+   body.push_back(0x2d);
+   body.push_back(0x00);
+   EmitU32Leb(body, 0);
+@@ -3910,12 +4150,14 @@ void EmitReadU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+   EmitU32Leb(body, 3);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u16));
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, sizeof(u16));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x7f);
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitLocalGet(body, 3);
+   body.push_back(0x6a);
++  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
+   body.push_back(0x2f);
+   body.push_back(0x00);
+   EmitU32Leb(body, 0);
+@@ -3942,6 +4184,64 @@ void EmitReadS16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+   EmitSignExtendI16(body);
+ }
+ 
++// Else arm of an integer store outside RAM. Gather pipe stores are appended here as
++// GPFifo::Write does; anything else calls `import_index` with the address and value
++// in locals 1 and 2.
++void EmitWriteOutsideRam(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes,
++                         u32 import_index)
++{
++  if (s_wasm_fragment_relocs)
++  {
++    EmitLocalGet(body, 1);
++    EmitI32Const(body, 0x0ffff000);
++    body.push_back(0x71);  // i32.and
++    EmitI32Const(body, GPFifo::GATHER_PIPE_PHYSICAL_ADDRESS);
++    body.push_back(0x46);  // i32.eq
++    if (bytes > 1)
++    {
++      EmitLocalGet(body, 1);
++      EmitI32Const(body, bytes - 1);
++      body.insert(body.end(), {0x71, 0x45, 0x71});  // i32.and; i32.eqz; i32.and
++    }
++    HintNextIf(body, true);  // most stores outside RAM go to the pipe
++    body.insert(body.end(), {0x04, 0x40});  // if
++    EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
++    if (bytes == 4)
++      EmitBswap32FromLocal(body, 2);
++    else if (bytes == 2)
++      EmitBswap16FromLocal(body, 2);
++    else
++      EmitLocalGet(body, 2);
++    body.push_back(bytes == 4 ? 0x36 : bytes == 2 ? 0x3b : 0x3a);  // i32.store, store16, store8
++    body.push_back(0x00);  // align 1
++    EmitU32Leb(body, 0);
++    EmitStateStoreU32Prefix(body);
++    EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
++    EmitI32Const(body, bytes);
++    body.push_back(0x6a);  // i32.add
++    EmitStateStoreU32Suffix(body, layout.gather_pipe_ptr_offset);
++    EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
++    EmitStateLoadU32(body, layout.gather_pipe_base_ptr_offset);
++    body.push_back(0x6b);  // i32.sub
++    EmitI32Const(body, GPFifo::GATHER_PIPE_SIZE);
++    body.push_back(0x4f);  // i32.ge_u
++    HintNextIf(body, false);  // a burst every 32 bytes
++    body.insert(body.end(), {0x04, 0x40});  // if
++    EmitLocalGet(body, 0);
++    EmitI32Const(body, 0);
++    EmitI32Const(body, 0);
++    EmitCallImport(body, WASM_IMPORT_FASTCHECK_GPFIFO_INDEX);
++    body.push_back(0x0b);
++    body.push_back(0x05);  // else
++  }
++  EmitLocalGet(body, 0);
++  EmitLocalGet(body, 1);
++  EmitLocalGet(body, 2);
++  EmitCallImport(body, import_index);
++  if (s_wasm_fragment_relocs)
++    body.push_back(0x0b);
++}
++
+ void EmitWriteU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+   EmitLocalGet(body, 1);
+@@ -3950,6 +4250,7 @@ void EmitWriteU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
+   EmitU32Leb(body, 3);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u32));
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, sizeof(u32));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x40);
+@@ -3958,15 +4259,13 @@ void EmitWriteU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitLocalGet(body, 3);
+   body.push_back(0x6a);
++  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
+   EmitLocalGet(body, 2);
+   body.push_back(0x36);
+   body.push_back(0x00);
+   EmitU32Leb(body, 0);
+   body.push_back(0x05);
+-  EmitLocalGet(body, 0);
+-  EmitLocalGet(body, 1);
+-  EmitLocalGet(body, 2);
+-  EmitCallImport(body, 1);
++  EmitWriteOutsideRam(body, layout, 4, 1);
+   body.push_back(0x0b);
+ }
+ 
+@@ -3978,21 +4277,20 @@ void EmitWriteU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+   EmitU32Leb(body, 3);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u8));
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, sizeof(u8));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitLocalGet(body, 3);
+   body.push_back(0x6a);
++  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
+   EmitLocalGet(body, 2);
+   body.push_back(0x3a);
+   body.push_back(0x00);
+   EmitU32Leb(body, 0);
+   body.push_back(0x05);
+-  EmitLocalGet(body, 0);
+-  EmitLocalGet(body, 1);
+-  EmitLocalGet(body, 2);
+-  EmitCallImport(body, 3);
++  EmitWriteOutsideRam(body, layout, 1, 3);
+   body.push_back(0x0b);
+ }
+ 
+@@ -4004,6 +4302,7 @@ void EmitWriteU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
+   EmitU32Leb(body, 3);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u16));
+   body.push_back(0x4d);
++  EmitOrMem2Range(body, sizeof(u16));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x40);
+@@ -4012,15 +4311,13 @@ void EmitWriteU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitLocalGet(body, 3);
+   body.push_back(0x6a);
++  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
+   EmitLocalGet(body, 2);
+   body.push_back(0x3b);
+   body.push_back(0x00);
+   EmitU32Leb(body, 0);
+   body.push_back(0x05);
+-  EmitLocalGet(body, 0);
+-  EmitLocalGet(body, 1);
+-  EmitLocalGet(body, 2);
+-  EmitCallImport(body, 5);
++  EmitWriteOutsideRam(body, layout, 2, 5);
+   body.push_back(0x0b);
+ }
+ 
+@@ -4036,14 +4333,15 @@ void EmitImportedHaltCheck(std::vector<u8>& body)
+   body.push_back(0x0b);
+ }
+ 
+-void EmitSystemCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount)
++void EmitSystemCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount,
++                    u32 extra)
+ {
+   EmitRegCacheFlushDirty(body);  // §28cx C1: helper reads GPRs from memory
+   EmitLocalGet(body, 0);
+   EmitI32Const(body, op.inst.hex);
+   EmitI32Const(body, op.address);
+   EmitI32Const(body, downcount);
+-  EmitI32Const(body, 0);
++  EmitI32Const(body, extra);
+   EmitCallImport(body, 10);
+   EmitImportedHaltCheck(body);
+   EmitRegCacheReloadAll(body);  // helper may have written arbitrary GPRs
+@@ -4338,6 +4636,7 @@ void EmitSetFprfZeroOrNormal(std::vector<u8>& body, const WasmStateLayout& layou
+     EmitStateLoadU32(body, layout.fpscr_offset);
+     EmitI32Const(body, 0x80u | 0x10u);  // VE | ZE
+     body.push_back(0x71);
++    HintNextIf(body, false);  // VE and ZE are off
+     body.push_back(0x04);
+     body.push_back(0x40);
+     EmitSetFprfZeroOrNormal(body, layout, value_local, 0, true);
+@@ -4433,6 +4732,7 @@ void EmitConvertToDouble(std::vector<u8>& body, u32 bits_local)
+   body.push_back(0x71);
+   EmitI32Const(body, 0x7f800000);
+   body.push_back(0x4b);  // i32.gt_u: NaN
++  HintNextIf(body, false);  // a NaN is rare
+   body.push_back(0x04);
+   body.push_back(0x7c);  // if (result f64)
+   EmitLocalGet(body, bits_local);
+@@ -4517,6 +4817,7 @@ void EmitConvertToSingle(std::vector<u8>& body, bool ftz)
+   body.push_back(0x6b);
+   EmitI32Const(body, 23);
+   body.push_back(0x49);  // i32.lt_u
++  HintNextIf(body, false);  // a denormal is rare
+   body.push_back(0x04);
+   body.push_back(0x7f);  // if (result i32)
+   EmitI32Const(body, 0x80000000);
+@@ -5247,6 +5548,7 @@ void EmitExactFpArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
+   if (paired)
+     EmitFpArithLane(body, layout, inst, kind, single, 1, c_lane1, r1, negate);
+   EmitLocalGet(body, 3);
++  HintNextIf(body, true);  // zero or normal results
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitStoreFprLaneFromLocal(body, layout, inst.FD, 0, r0);
+@@ -5293,6 +5595,7 @@ void EmitExactFrsp(std::vector<u8>& body, const WasmStateLayout& layout,
+   body.push_back(0x22);
+   EmitU32Leb(body, b);
+   EmitIsZeroOrNormalSingleResult(body);
++  HintNextIf(body, true);  // a zero or normal single
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitLocalGet(body, b);
+@@ -5347,6 +5650,7 @@ void EmitExactFctiwz(std::vector<u8>& body, const WasmStateLayout& layout,
+   const UGeckoInstruction inst = op.inst;
+   const u32 b = WasmFpScratchLocal(0);
+   EmitFpFastPathMsrCondition(body, layout);
++  HintNextIf(body, true);  // FP exceptions off
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitStateLoadF64(body, PsOffset(layout, inst.FB, 0));
+@@ -5359,6 +5663,7 @@ void EmitExactFctiwz(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitF64ConstBits(body, std::bit_cast<u64>(2147483648.0));
+   body.push_back(0x63);  // f64.lt
+   body.push_back(0x71);
++  HintNextIf(body, true);  // in the range of an i32
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitLocalGet(body, b);
+@@ -5492,6 +5797,7 @@ void EmitFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitStateLoadU32(body, layout.msr_offset);
+   EmitI32Const(body, 1u << 13);
+   body.push_back(0x71);
++  HintNextIf(body, true);  // the FPU is on
+   body.push_back(0x04);
+   body.push_back(0x40);
+ 
+@@ -5503,6 +5809,7 @@ void EmitFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
+   body.push_back(0x61);
+   body.push_back(0x71);
+ 
++  HintNextIf(body, true);  // neither is a NaN
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitStateLoadF64(body, PsOffset(layout, inst.FA, 0));
+@@ -5661,11 +5968,88 @@ void EmitDirectStfdToL1(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitStoreU32BigEndianToL1AddressOffset(body, layout, sizeof(u32));
+ }
+ 
++// lfs and stfs for region code, with the conversion emitted once instead of in each memory
++// arm to keep hot code small. Blocks outside regions keep their bytes and cache keys.
++void EmitRegionLfs(std::vector<u8>& body, const WasmStateLayout& layout,
++                   const PPCAnalyst::CodeOp& op, u32 downcount)
++{
++  const UGeckoInstruction inst = op.inst;
++  // block $done  block $bits  <bits to local 2, br $bits; or helper, br $done>  end
++  // <convert, store>  end
++  body.insert(body.end(), {0x02, 0x40, 0x02, 0x40});
++  for (const bool l1_cache : {false, true})
++  {
++    EmitAlignedFloatFastPathCondition(body, layout, l1_cache);
++    HintNextIf(body, !l1_cache);  // aligned, in RAM; the locked cache is rare
++    body.insert(body.end(), {0x04, 0x40});  // if
++    if (l1_cache)
++      EmitLoadU32BigEndianFromL1AddressOffset(body, layout, 0);
++    else
++      EmitLoadU32BigEndianFromRamAddressOffset(body, layout, 0);
++    EmitLocalSet(body, 2);
++    body.insert(body.end(), {0x0c, 0x01, 0x0b});  // br $bits; end
++  }
++  EmitLfsImportCall(body, inst, op.address, downcount);
++  body.insert(body.end(), {0x0c, 0x01, 0x0b});  // br $done; end $bits
++  EmitConvertToDouble(body, 2);
++  EmitLocalSet(body, 6);
++  for (const u32 lane : {0u, 1u})
++  {
++    EmitStateStoreU32Prefix(body);
++    EmitLocalGet(body, 6);
++    EmitStateStoreF64Suffix(body, PsOffset(layout, inst.FD, lane));
++  }
++  body.push_back(0x0b);  // end $done
++}
++
++void EmitRegionStfs(std::vector<u8>& body, const WasmStateLayout& layout,
++                    const PPCAnalyst::CodeOp& op, u32 downcount)
++{
++  const UGeckoInstruction inst = op.inst;
++  // The helper reads the register by itself.
++  EmitStateLoadF64(body, PsOffset(layout, inst.FS, 0));
++  EmitConvertToSingle(body, false);
++  EmitLocalSet(body, 2);
++  // No hint: the hottest stfs go to the gather pipe, in the else-if arm.
++  EmitAlignedFloatFastPathCondition(body, layout, false);
++  body.insert(body.end(), {0x04, 0x40});  // if: RAM
++  EmitStoreU32BigEndianToRamAddressOffset(body, layout, 0);
++  body.push_back(0x05);
++  EmitAlignedFloatFastPathCondition(body, layout, true);
++  HintNextIf(body, false);  // the locked cache is rare
++  body.insert(body.end(), {0x04, 0x40});
++  EmitStoreU32BigEndianToL1AddressOffset(body, layout, 0);
++  body.push_back(0x05);
++  EmitGatherPipeFloatStoreCondition(body, layout);
++  HintNextIf(body, true);  // most stores outside RAM go to the pipe
++  body.insert(body.end(), {0x04, 0x40});
++  EmitStoreU32BigEndianToGatherPipe(body, layout);
++  EmitFastCheckGatherPipeIfFull(body, layout);
++  body.push_back(0x05);
++  EmitStfsImportCall(body, inst, op.address, downcount);
++  body.insert(body.end(), {0x0b, 0x0b, 0x0b});
++}
++
+ void EmitFloatLoadStore(std::vector<u8>& body, const WasmStateLayout& layout,
+                         const PPCAnalyst::CodeOp& op, u32 downcount, bool load, bool update)
+ {
+   const UGeckoInstruction inst = op.inst;
+ 
++  if (s_wasm_fragment_relocs)
++  {
++    if (load)
++      EmitRegionLfs(body, layout, op, downcount);
++    else
++      EmitRegionStfs(body, layout, op, downcount);
++    if (update)
++    {
++      EmitStateStoreU32Prefix(body);
++      EmitLocalGet(body, 1);
++      EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
++    }
++    return;
++  }
++
+   EmitAlignedFloatFastPathCondition(body, layout, false);
+   // A load is likely in RAM. A store is not hinted: stfs to the gather pipe
+   // (vertex submission, the hottest stores) takes the inline else-if arm.
+@@ -5680,6 +6064,7 @@ void EmitFloatLoadStore(std::vector<u8>& body, const WasmStateLayout& layout,
+ 
+   body.push_back(0x05);
+   EmitAlignedFloatFastPathCondition(body, layout, true);
++  HintNextIf(body, false);  // the locked cache is rare
+   body.push_back(0x04);
+   body.push_back(0x40);
+   if (load)
+@@ -5691,6 +6076,7 @@ void EmitFloatLoadStore(std::vector<u8>& body, const WasmStateLayout& layout,
+   if (!load)
+   {
+     EmitGatherPipeFloatStoreCondition(body, layout);
++    HintNextIf(body, true);  // most stores outside RAM go to the pipe
+     body.push_back(0x04);
+     body.push_back(0x40);
+     EmitDirectStfsToGatherPipe(body, layout, inst);
+@@ -5869,6 +6255,7 @@ void EmitFpuAvailableOrFallback(std::vector<u8>& body, const PPCAnalyst::CodeOp&
+   EmitStateLoadU32(body, layout.msr_offset);
+   EmitI32Const(body, 1u << 13);
+   body.push_back(0x71);
++  HintNextIf(body, true);  // the FPU is on
+   body.push_back(0x04);
+   body.push_back(0x40);
+ }
+@@ -5932,6 +6319,7 @@ void EmitPairedSingleSum(std::vector<u8>& body, const WasmStateLayout& layout,
+   const u32 sum_lane = inst.SUBOP5 == 11 ? 1 : 0, other_lane = 1 - sum_lane;
+   const u32 sum = WasmFpScratchLocal(0), other = WasmFpScratchLocal(1);
+   EmitFpFastPathMsrCondition(body, layout);
++  HintNextIf(body, true);  // FP exceptions off
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitI32Const(body, 1);
+@@ -5949,6 +6337,7 @@ void EmitPairedSingleSum(std::vector<u8>& body, const WasmStateLayout& layout,
+   body.push_back(0xbb);  // f64.promote_f32
+   EmitLocalSet(body, other);
+   EmitLocalGet(body, 3);
++  HintNextIf(body, true);  // zero or normal results
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitStoreFprLaneFromLocal(body, layout, inst.FD, sum_lane, sum);
+@@ -6080,6 +6469,7 @@ void EmitApproximateReciprocal(std::vector<u8>& body, const WasmStateLayout& lay
+   const bool paired = inst.OPCD == 4;
+   const u32 r0 = WasmFpScratchLocal(0), r1 = WasmFpScratchLocal(1);
+   EmitFpFastPathMsrCondition(body, layout);
++  HintNextIf(body, true);  // FP exceptions off
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitI32Const(body, 1);
+@@ -6088,6 +6478,7 @@ void EmitApproximateReciprocal(std::vector<u8>& body, const WasmStateLayout& lay
+   if (paired)
+     EmitApproximateReciprocalLane(body, layout, inst.FB, 1, r1);
+   EmitLocalGet(body, 3);
++  HintNextIf(body, true);  // the lanes stayed on the fast path
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitStoreFprLaneFromLocal(body, layout, inst.FD, 0, r0);
+@@ -6187,6 +6578,7 @@ void EmitFrsqrte(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitI64Const(body, 0x7ff0000000000000ull - (u64{1} << 52));
+   body.push_back(0x54);  // i64.lt_u
+   body.push_back(0x71);
++  HintNextIf(body, true);  // positive and normal
+   body.push_back(0x04);
+   body.push_back(0x40);
+   // i = ((exponent & 2^52) | mantissa) >> 37, a 16-bit index
+@@ -6557,6 +6949,7 @@ void EmitLoadPsqFloatPair(std::vector<u8>& body, const WasmStateLayout& layout,
+   simd(0x11);
+   simd(0x3b);  // i32x4.gt_s (both sides below 2^31)
+   simd(0x53);  // v128.any_true
++  HintNextIf(body, false);  // a NaN is rare
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitLoadPsqFloatLane(body, layout, fd, 0, 0);
+@@ -6701,6 +7094,7 @@ void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout
+     EmitPsqTypeScaleFastPathCondition(body, layout, inst, true, QUANTIZE_U8, 61, sizeof(u8),
+                                       true);
+   }
++  HintNextIf(body, true);  // the other arm is the helper
+   body.push_back(0x04);
+   body.push_back(0x40);
+ 
+@@ -6832,11 +7226,51 @@ void LogWasmBlockReject(const char* reason, const GekkoOPInfo* opinfo, u32 inst_
+ // #define DOLPHIN_WEB_DISABLE_FASTOTHER_31SUBFCX_ADDZEX  // subfcx(8)+addzex(202) pair
+ // ---- end bisect toggles -------------------------------------------------------
+ 
++// SYSTEM_DCBX_LOOP word for the dcbx about to be emitted, or 0.
++thread_local u32 t_dcbx_loop_extra = 0;
++
++// Nonzero when ops[i] is a dcbx that heads a flush loop, as detected by TryWriteDcbxLoop.
++u32 DcbxLoopExtra(std::span<const PPCAnalyst::CodeOp> ops, std::size_t i)
++{
++  const PPCAnalyst::CodeOp& dcbx = ops[i];
++  const u32 subop = dcbx.inst.SUBOP10;
++  if (dcbx.inst.OPCD != 31 || (subop != 54 && subop != 86 && subop != 470) ||
++      dcbx.inst.RA != 0 || dcbx.inst.RB == 0 || i + 2 >= ops.size() ||
++      !IsDcbxLoopAddressStep(ops[i + 1].inst, dcbx.inst.RB))
++  {
++    return 0;
++  }
++  u32 cycles = dcbx.opinfo->num_cycles + ops[i + 1].opinfo->num_cycles;
++  if (IsCtrDcbxLoopBranch(ops[i + 2].inst, ops[i + 2].address, dcbx.address))
++  {
++    cycles += ops[i + 2].opinfo->num_cycles;
++    return cycles == 0 || cycles > 0xff ? 0 : SYSTEM_DCBX_LOOP | cycles;
++  }
++  const std::optional<u32> count_gpr = GetCountedDcbxLoopRegister(ops[i + 2].inst, dcbx.inst.RB);
++  if (!count_gpr || i + 3 >= ops.size() ||
++      !IsCountedDcbxLoopBranch(ops[i + 3].inst, ops[i + 3].address, dcbx.address))
++  {
++    return 0;
++  }
++  cycles += ops[i + 2].opinfo->num_cycles + ops[i + 3].opinfo->num_cycles;
++  return cycles == 0 || cycles > 0xff ? 0 :
++                                        SYSTEM_DCBX_LOOP | SYSTEM_DCBX_LOOP_COUNTED |
++                                            (*count_gpr << 8) | cycles;
++}
++
+ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateLayout& layout,
+                                          const PPCAnalyst::CodeOp& op, u32 downcount)
+ {
+   const UGeckoInstruction inst = op.inst;
+ 
++  // The system helper runs the sc's handler, and then the block goes on.
++  if (inst.OPCD == 17 && s_wasm_fragment_relocs)
++  {
++    EmitSystemCall(body, op, downcount);
++    EmitStoreNpcConst(body, layout, op.address + 4);
++    return true;
++  }
++
+ #ifdef DOLPHIN_WEB_DISABLE_FASTFP
+   if ((op.opinfo->flags & FL_USE_FPU) != 0)
+     return false;
+@@ -7629,7 +8063,7 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+     }
+     if (inst.SUBOP10 == 54 || inst.SUBOP10 == 86 || inst.SUBOP10 == 470)
+     {
+-      EmitSystemCall(body, op, downcount);
++      EmitSystemCall(body, op, downcount, s_wasm_fragment_relocs ? t_dcbx_loop_extra : 0);
+       return true;
+     }
+     if (inst.SUBOP10 == 246 || inst.SUBOP10 == 278)
+@@ -8667,21 +9101,38 @@ std::vector<u8> BuildWasmCachedInterpreterBlock(std::span<const PPCAnalyst::Code
+       EmitLocalSet(body, WASM_GPR_LOCAL_BASE + static_cast<u32>(bit));
+     }
+   }
++  if (s_wasm_fragment_relocs)
++  {
++    s_wasm_fragment_relocs->prologue_end = body.size();
++    for (u32 i = 0; i < 32; ++i)
++      if (s_gpr_rc.active && s_gpr_rc.present[i])
++        s_wasm_fragment_relocs->present_gprs |= 1u << i;
++  }
+ 
+   u32 downcount = 0;
+   t_fused_cr.valid = false;
++  const PPCAnalyst::CodeOp* split = nullptr;
+   for (const PPCAnalyst::CodeOp& op : ops)
+   {
+     downcount += op.opinfo->num_cycles;
+     if (op.skip)
+       continue;
++    // Branch on the closing bc. Its test goes after the ops, which is safe: it writes no GPR.
++    if (s_wasm_fragment_relocs && s_wasm_fragment_relocs->want_split && &op == &ops.back() &&
++        IsSplittableBranch(op))
++    {
++      split = &op;
++      continue;
++    }
+ 
+     // 0111: an op that writes the recorded compare's operands or field ends it.
+     if (t_fused_cr.valid && ((op.regsOut & t_fused_cr.gprs).Count() != 0 ||
+                              op.crOut[t_fused_cr.field]))
+       t_fused_cr.valid = false;
+     t_region_op = &op;
++    t_dcbx_loop_extra = s_wasm_fragment_relocs ? DcbxLoopExtra(ops, static_cast<std::size_t>(&op - ops.data())) : 0;
+     const bool emitted = EmitWasmSupportedIntegerInstruction(body, layout, op, downcount);
++    t_dcbx_loop_extra = 0;
+     t_region_op = nullptr;
+     if (!emitted)
+     {
+@@ -8710,6 +9161,13 @@ std::vector<u8> BuildWasmCachedInterpreterBlock(std::span<const PPCAnalyst::Code
+   // already flushed before their call, so every exit path is covered.
+   EmitRegCacheFlushDirty(body);
+ 
++  if (split)
++  {
++    EmitSplitBranchTest(body, layout, *split);
++    EmitLocalSet(body, WASM_SPLIT_TEST_LOCAL);
++    s_wasm_fragment_relocs->split = true;
++    s_wasm_fragment_relocs->split_taken = ConditionalBranchTarget(*split);
++  }
+   if (write_npc)
+   {
+     EmitStateStoreU32Prefix(body);
+@@ -9178,27 +9636,20 @@ struct RegionLookupSlot
+   u32 index_plus_one = 0;
+ };
+ std::array<RegionLookupSlot, 8192> s_region_lookup{};
+-// 0187: the chaining cache. A slot holds an entry pc and the handle of a
+-// region that was live, verified and mapped at that pc when the slot was
+-// filled, valid while s_chain_cache_epoch has not moved since. The epoch moves
+-// whenever that could stop being true: s_region_at changes (installs, drops,
+-// a shutdown: ClearRegionLookup), a region is no longer verified (an
+-// invalidation it survives, a cache clear: UnverifyAllRegions). A region
+-// verified again needs nothing: a slot is only ever filled from a verified one.
+-struct ChainCacheSlot
++// Chaining cache (PowerPCState::region_links). Links are only filled from verified
++// regions and stay valid until the epoch moves, which happens whenever s_region_at
++// changes or a region stops being verified.
++u32 s_chain_cache_epoch = 1;  // never 0, which the state uses for disabled links
++// Region modules check links against the state's epoch; PublishLinkEpoch writes it.
++void MoveChainEpoch()
+ {
+-  u32 pc = 0;
+-  int handle = 0;
+-  u32 epoch = 0;
+-  u32 pad = 0;
+-};
+-constexpr u32 CHAIN_CACHE_SLOTS = 16384;
+-// Sized at the first chain with the bit on: off, it costs no memory.
+-std::vector<ChainCacheSlot> s_chain_cache;
+-u32 s_chain_cache_epoch = 1;  // slots start at 0: never valid
++  ++s_chain_cache_epoch;
++  Core::System::GetInstance().GetPPCState().region_link_epoch =
++      PowerPC::PowerPCState::REGION_LINKS_OFF;
++}
+ inline void ClearRegionLookup()
+ {
+-  ++s_chain_cache_epoch;
++  MoveChainEpoch();
+   s_region_lookup.fill({});
+ }
+ constexpr u32 NO_REGION = 0xffffffffu;
+@@ -9423,6 +9874,17 @@ void SignalRegionWaiters(u32 slot)
+ constexpr u32 REGION_INSTALLS_PER_SLICE = 8;
+ constexpr double REGION_INSTALL_BUDGET_MS = 2.0;
+ 
++// Debug profile written by region code: the running block (0 outside regions) and the
++// runs of each block in slot (start / 4) % SLOTS.
++struct RegionBlockProfile
++{
++  static constexpr u32 SLOTS = 1u << 21;
++  u32 pc;
++  u32 slots;  // SLOTS, written when the profile is requested
++  u32 runs[SLOTS];
++};
++RegionBlockProfile s_region_block_profile{};
++
+ // Stats, layout v1 (agreed with the harness, harness/probes/race-perf.mjs):
+ // off until DolphinWeb_JitRegionStats is first called with sample_every >= 0.
+ // Version 2: the diagnostics tail holds three top misses, then the install
+@@ -9617,7 +10079,7 @@ void UnverifyAllRegions()
+ {
+   for (InstalledRegion& region : s_regions)
+     region.verified = false;
+-  ++s_chain_cache_epoch;  // 0187
++  MoveChainEpoch();  // 0187
+ }
+ 
+ // On the CPU thread at a slice boundary: compile and map queued regions. A
+@@ -9755,7 +10217,10 @@ bool RegionInstallable(const PendingRegion& pending)
+     return false;
+   }
+   if (std::any_of(pending.entries.begin(), pending.entries.end(),
+-                  [](u32 pc) { return HLE::GetHookByAddress(pc) != 0; }))
++                  [](u32 pc) { return HLE::GetHookByAddress(pc) != 0; }) ||
++      std::any_of(pending.members.begin(), pending.members.end(), [&](const RegionMember& m) {
++        return HLE::GetHookByAddress(pending.ranges[2 * m.first_range]) != 0;
++      }))
+   {
+     s_region_stats.regions_hle_refused += 1;
+     return false;
+@@ -10255,6 +10720,8 @@ bool RegionGuardsHold(const PowerPC::PowerPCState& ppc_state)
+   return !ppc_state.msr.LE && !ppc_state.msr.FE0 && !ppc_state.msr.FE1 && HID2(ppc_state).LSQE;
+ }
+ 
++void PublishLinkEpoch(PowerPC::PowerPCState& ppc_state);
++
+ bool TryRunRegion(PowerPC::PowerPCState& ppc_state)
+ {
+   if (!RegionFilterHas(ppc_state.pc))
+@@ -10310,6 +10777,7 @@ bool TryRunRegion(PowerPC::PowerPCState& ppc_state)
+   // the call depth starts at 0 whatever a run before left (a trap, a path
+   // that did not take it back down).
+   ppc_state.region_call_depth = 0;
++  PublishLinkEpoch(ppc_state);
+   int code;
+   if (s_region_stats_on && s_region_stats.sample_every != 0)
+   {
+@@ -10326,6 +10794,7 @@ bool TryRunRegion(PowerPC::PowerPCState& ppc_state)
+   {
+     code = run(static_cast<int>(reinterpret_cast<std::uintptr_t>(&ppc_state)));
+   }
++  s_region_block_profile.pc = 0;
+   // 0142: a guest return passed up past every wasm call, counted with the
+   // call counters (whether or not the region stats are on).
+   if (code == 3 && ppc_state.region_call_stats_on) [[unlikely]]
+@@ -10400,10 +10869,21 @@ void ResetRegionChainStats()
+   s_chain_break_pcs.clear();
+ }
+ 
++// 0 while chaining is off, which no link matches.
++void PublishLinkEpoch(PowerPC::PowerPCState& ppc_state)
++{
++  const bool links_on =
++      s_region_chain_enabled.load(std::memory_order_relaxed) &&
++      (s_dolphin_web_disable_mask.load(std::memory_order_relaxed) &
++       DOLPHIN_WEB_ENABLE_REGION_CHAIN_CACHE) != 0;
++  ppc_state.region_link_epoch =
++      links_on ? s_chain_cache_epoch : PowerPC::PowerPCState::REGION_LINKS_OFF;
++}
++
+ int RegionChainNext(int state_ptr)
+ {
+-  const auto& ppc_state =
+-      *reinterpret_cast<const PowerPC::PowerPCState*>(static_cast<std::uintptr_t>(state_ptr));
++  auto& ppc_state =
++      *reinterpret_cast<PowerPC::PowerPCState*>(static_cast<std::uintptr_t>(state_ptr));
+   RegionChainStats& stats = s_region_chain_stats;
+   stats.enabled = s_region_chain_enabled.load(std::memory_order_relaxed) ? 1 : 0;
+   if (!stats.enabled)
+@@ -10421,14 +10901,13 @@ int RegionChainNext(int state_ptr)
+   // at pc) is the slot's, valid while the epoch holds.
+   // The mask read once per chain, for every switch below.
+   const u32 chain_mask = s_dolphin_web_disable_mask.load(std::memory_order_relaxed);
+-  ChainCacheSlot* cached = nullptr;
++  PowerPC::PowerPCState::RegionLink* cached = nullptr;
+   if ((chain_mask & DOLPHIN_WEB_ENABLE_REGION_CHAIN_CACHE) != 0)
+   {
+-    if (s_chain_cache.empty())
+-      s_chain_cache.resize(CHAIN_CACHE_SLOTS);
+-    cached = &s_chain_cache[(ppc_state.pc >> 2) & (CHAIN_CACHE_SLOTS - 1)];
++    cached = &ppc_state.region_links[(ppc_state.pc >> 2) &
++                                     (PowerPC::PowerPCState::REGION_LINKS - 1)];
+   }
+-  if (cached && cached->pc == ppc_state.pc && cached->epoch == s_chain_cache_epoch)
++  if (cached && cached->tag == (ppc_state.pc | 1) && cached->epoch == s_chain_cache_epoch)
+   {
+     if (!s_regions_enabled.load(std::memory_order_relaxed) || !ppc_state.msr.IR ||
+         !ppc_state.msr.DR || !RegionGuardsHold(ppc_state) ||
+@@ -10467,7 +10946,10 @@ int RegionChainNext(int state_ptr)
+       target = fragment->second;
+   }
+   if (cached)
+-    *cached = {ppc_state.pc, target, s_chain_cache_epoch, 0};
++  {
++    *cached = {ppc_state.pc | 1, target, s_chain_cache_epoch, 0};
++    PublishLinkEpoch(ppc_state);
++  }
+   stats.chained += 1;
+   return target;
+ }
+@@ -10480,6 +10962,29 @@ extern "C" EMSCRIPTEN_KEEPALIVE int DolphinWeb_RegionChainHelper()
+   return static_cast<int>(reinterpret_cast<std::uintptr_t>(&RegionChainNext));
+ }
+ 
++// For src/aot-region-module.js: [version, links, count, epoch, MSR, MSR bits that must
++// be set, feature flags, flags that must be clear], the conditions of RegionChainNext.
++extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_RegionLinkLayout(u32* out)
++{
++  const auto& ppc = Core::System::GetInstance().GetPPCState();
++  const auto base = reinterpret_cast<std::uintptr_t>(&ppc);
++  const auto offset = [base](const void* field) {
++    return static_cast<u32>(reinterpret_cast<std::uintptr_t>(field) - base);
++  };
++  static_assert(sizeof(PowerPC::PowerPCState::RegionLink) == 16);
++  out[0] = 1;
++  out[1] = offset(ppc.region_links.data());
++  out[2] = PowerPC::PowerPCState::REGION_LINKS;
++  out[3] = offset(&ppc.region_link_epoch);
++  UReg_MSR translation{};
++  translation.IR = 1;
++  translation.DR = 1;
++  out[4] = offset(&ppc.msr);
++  out[5] = translation.Hex;
++  out[6] = offset(&ppc.feature_flags);
++  out[7] = FEATURE_FLAG_PERFMON;
++}
++
+ // ?regionchain=0 turns region chaining off (every exit returns to the
+ // dispatcher, as before 0102); on by default. Any thread.
+ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_JitSetRegionChaining(int enabled)
+@@ -10496,6 +11001,13 @@ extern "C" EMSCRIPTEN_KEEPALIVE u32 DolphinWeb_JitRegionTransitionTop()
+   return static_cast<u32>(reinterpret_cast<std::uintptr_t>(s_transition_top.data()));
+ }
+ 
++// {u32 pc, u32 slots, u32 runs[slots]}
++extern "C" EMSCRIPTEN_KEEPALIVE u32 DolphinWeb_RegionBlockProfile()
++{
++  s_region_block_profile.slots = RegionBlockProfile::SLOTS;
++  return static_cast<u32>(reinterpret_cast<std::uintptr_t>(&s_region_block_profile));
++}
++
+ // Patch 0156: the guest cycles ran outside the regions by the PC a chain of
+ // blocks started at, the 64 most costly (RegionMissTop); while stats are on,
+ // timing or not, published by the CPU thread with the stats.
+@@ -10516,6 +11028,9 @@ extern "C" EMSCRIPTEN_KEEPALIVE u32 DolphinWeb_JitRegionChainStats()
+ // dropped then if it changed. From JitInterface.
+ void DolphinWeb_InvalidateRegions(u32 address, u32 size, bool forced)
+ {
++  // Regions only hold MEM1 code; without this, MEM2 writes fold onto MEM1 and drop regions.
++  if (size < 0x01800000 && (address & 0x3fffffff) >= 0x01800000)
++    return;
+   // MEM1 offsets: the 0x8 and 0xC views and DMA (physical) addresses meet.
+   const u64 begin = address & 0x01ffffff;
+   const u64 end = size >= 0x01800000 ? u64{0x01800000} : begin + size;
+@@ -10574,7 +11089,7 @@ void DolphinWeb_InvalidateRegions(u32 address, u32 size, bool forced)
+       else
+       {
+         s_regions[index].verified = false;
+-        ++s_chain_cache_epoch;  // 0187
++        MoveChainEpoch();  // 0187
+         s_region_invalidated_kept += 1;
+       }
+       break;
+@@ -10597,6 +11112,44 @@ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_UnverifyRegions()
+ // pairs of the guest code it was translated from, member after member;
+ // members: (range count, hash lo, hash hi) per function, the plan's FNV-1a 64
+ // of its ranges. A region whose code no longer matches is never installed.
++// Words of a module's custom section. Empty if there is none or the module is malformed.
++std::vector<u32> CustomSectionWords(std::span<const u8> bytes, std::string_view name)
++{
++  std::size_t at = 8;
++  const auto leb = [&](u32& value) {
++    value = 0;
++    for (u32 shift = 0; at < bytes.size() && shift < 35; shift += 7)
++    {
++      const u8 byte = bytes[at++];
++      value |= static_cast<u32>(byte & 0x7f) << shift;
++      if ((byte & 0x80) == 0)
++        return true;
++    }
++    return false;
++  };
++  while (at < bytes.size())
++  {
++    const u8 id = bytes[at++];
++    u32 size = 0;
++    if (!leb(size) || size > bytes.size() - at)
++      return {};
++    const std::size_t end = at + size;
++    u32 name_size = 0;
++    if (id == 0 && leb(name_size) && name_size <= end - at &&
++        std::string_view(reinterpret_cast<const char*>(bytes.data() + at), name_size) == name)
++    {
++      at += name_size;
++      if ((end - at) % 4 != 0)
++        return {};
++      std::vector<u32> words((end - at) / 4);
++      std::memcpy(words.data(), bytes.data() + at, end - at);
++      return words;
++    }
++    at = end;
++  }
++  return {};
++}
++
+ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_AotQueueRegion(const u8* bytes, u32 size,
+                                                                const u32* entries, u32 entry_count,
+                                                                const u32* ranges, u32 range_count,
+@@ -10620,6 +11173,15 @@ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_AotQueueRegion(const u8* bytes,
+   }
+   if (next != range_count || pending.members.empty())
+     return;
++  // An inlined callee counts as a member, so its code is checked and watched too.
++  const std::vector<u32> leaves =
++      CustomSectionWords(std::span<const u8>{bytes, size}, "region-leaves");
++  for (std::size_t i = 0; i + 3 < leaves.size(); i += 4)
++  {
++    pending.members.push_back({static_cast<u32>(pending.ranges.size() / 2), 1,
++                               (u64{leaves[i + 3]} << 32) | leaves[i + 2]});
++    pending.ranges.insert(pending.ranges.end(), {leaves[i], leaves[i + 1]});
++  }
+   pending.layout_hash = layout_hash;  // 0 (a caller without it): never installed
+   pending.ram_base = ram_base;  // the addresses its heap sites hold (0084)
+   pending.l1_base = l1_base;
+@@ -15028,9 +15590,16 @@ WasmStateLayout CurrentWasmStateLayout(Core::System& system)
+ // MSR is now.
+ thread_local bool t_aot_translating = false;
+ 
++// In instructions, including the blr.
++constexpr u32 INLINE_LEAF_WORDS = 24;
++// Tests of real calls turn this off, because their callees are leaves.
++bool s_inline_leaves = true;
++
+ struct FragmentBlock
+ {
+   u32 start = 0;
++  u32 end = 0;             // past its last instruction
++  bool writes_lr = false;  // has a mtlr
+   std::vector<u8> expr;
+   std::vector<WasmFragmentRelocs::Reloc> relocs;  // offsets in expr
+   u32 cycles = 0;
+@@ -15044,7 +15613,9 @@ struct FragmentBlock
+   // the region picks up again after the whole block (the loop's exit).
+   u32 outside_until = 0;
+   // 0142: ends with a bl (a guest call): its callee and the continuation.
++  // Has a bctrl, whose target is only known at run time.
+   bool call = false;
++  bool call_computed = false;
+   u32 call_target = 0, call_return = 0;
+   // 0142: ends with a bclr without link (a guest return); a conditional one
+   // falls through to return_fallthrough when not taken.
+@@ -15056,6 +15627,16 @@ struct FragmentBlock
+   // 0183: ends with a mtmsr the region goes on past (the next block is its
+   // successor) as long as only MSR.EE changed; else it exits as `exits`.
+   bool msr_guard = false;
++  // Ends with a bc whose test is in WASM_SPLIT_TEST_LOCAL.
++  bool split = false;
++  u32 split_taken = 0, split_fallthrough = 0;
++  u32 prologue = 0;  // bytes of expr that load the GPRs into locals
++  u32 present = 0;   // those GPRs, one bit each
++  // Of those, the ones read before they are written (GprsAssignedFirst).
++  u32 live_in = 0;
++  bool writes_any_gpr = false;  // through a helper, including GPRs that are not in locals
++  // The only successor when the block ends without a test.
++  u32 static_next = UINT32_MAX;
+ };
+ 
+ // Locals of a block body (a fragment's blocks share the function's locals).
+@@ -15093,6 +15674,15 @@ bool RegionInterpretsInline(const PPCAnalyst::CodeOp& op)
+   return !(inst.OPCD == 4 && inst.SUBOP10 == 1014);  // dcbz_l: a cache op
+ }
+ 
++// Run through the system helper so these frequent ops do not leave the region.
++bool RegionTakesSystemOp(const PPCAnalyst::CodeOp& op)
++{
++  const UGeckoInstruction inst = op.inst;
++  return inst.OPCD == 17 ||  // sc
++         (inst.OPCD == 31 && (inst.SUBOP10 == 371 || inst.SUBOP10 == 54 ||
++                              inst.SUBOP10 == 86 || inst.SUBOP10 == 470));
++}
++
+ // 0111: the ops that may set XER.SO (mtxer, mcrxr, the OE forms) run
+ // outside regions, which rely on SO staying clear inside them.
+ bool RegionMaySetSo(const PPCAnalyst::CodeOp& op)
+@@ -15107,6 +15697,105 @@ bool RegionMaySetSo(const PPCAnalyst::CodeOp& op)
+   return (op.opinfo->flags & FL_SET_OE) != 0 && inst.OE;
+ }
+ 
++// GPRs the block assigns before any use, outside any nesting, so their loads can go: V8
++// keeps an unused load because it may trap. Returns none on an unknown instruction.
++u32 GprsAssignedFirst(std::span<const u8> code)
++{
++  std::size_t at = 0;
++  bool known = true;
++  const auto leb = [&] {  // skips a LEB128, signed or not
++    u32 value = 0;
++    for (u32 shift = 0; at < code.size(); shift += 7)
++    {
++      const u8 byte = code[at++];
++      if (shift < 32)
++        value |= static_cast<u32>(byte & 0x7f) << shift;
++      if ((byte & 0x80) == 0)
++        return value;
++    }
++    known = false;
++    return value;
++  };
++  const auto skip = [&](std::size_t bytes) { at += bytes; };
++  u32 assigned_first = 0, seen = 0, depth = 0;
++  while (known && at < code.size())
++  {
++    const u8 op = code[at++];
++    if (op == 0x02 || op == 0x03 || op == 0x04)  // block, loop, if
++    {
++      skip(1);
++      depth += 1;
++    }
++    else if (op == 0x0b)  // end
++    {
++      known = depth > 0;
++      depth -= 1;
++    }
++    else if (op == 0x20 || op == 0x21 || op == 0x22)  // local.get, local.set, local.tee
++    {
++      const u32 local = leb();
++      if (local < WASM_GPR_LOCAL_BASE || local >= WASM_GPR_LOCAL_BASE + 32)
++        continue;
++      const u32 bit = 1u << (local - WASM_GPR_LOCAL_BASE);
++      if ((seen & bit) == 0 && op != 0x20 && depth == 0)
++        assigned_first |= bit;
++      seen |= bit;
++    }
++    else if (op == 0x0c || op == 0x0d || op == 0x10 || op == 0x12 || op == 0x23 || op == 0x24 ||
++             op == 0x41 || op == 0x42)  // br, br_if, call, return_call, global.*, i32/i64.const
++    {
++      leb();
++    }
++    else if (op >= 0x28 && op <= 0x3e)  // loads and stores: align, offset
++    {
++      leb();
++      leb();
++    }
++    else if (op == 0x43)  // f32.const
++    {
++      skip(4);
++    }
++    else if (op == 0x44)  // f64.const
++    {
++      skip(8);
++    }
++    else if (op == 0xfc)  // saturating truncations (0..7)
++    {
++      known = leb() <= 7;
++    }
++    else if (op == 0xfd)  // SIMD
++    {
++      const u32 simd = leb();
++      if (simd <= 11 || simd == 92 || simd == 93)  // v128.load*, v128.store, load zero
++      {
++        leb();
++        leb();
++      }
++      else if (simd == 12 || simd == 13)  // v128.const, i8x16.shuffle
++      {
++        skip(16);
++      }
++      else if (simd >= 21 && simd <= 34)  // extract_lane, replace_lane
++      {
++        skip(1);
++      }
++      else if (simd >= 84 && simd <= 91)  // load_lane, store_lane
++      {
++        leb();
++        leb();
++        skip(1);
++      }
++    }
++    else if (!(op == 0x00 || op == 0x01 || op == 0x05 || op == 0x0f || op == 0x1a || op == 0x1b ||
++               (op >= 0x45 && op <= 0xc4)))
++    {
++      // Neither one of those nor a numeric op, which have no immediates.
++      known = false;
++    }
++  }
++  return known && at == code.size() && depth == 0 ? assigned_first : 0;
++}
++
+ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock* out)
+ {
+   auto& ppc = system.GetPPCState();
+@@ -15138,7 +15827,8 @@ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock*
+   for (; prefix < block.m_num_instructions; ++prefix)
+   {
+     const PPCAnalyst::CodeOp& op = buffer[prefix];
+-    if ((!IsPpcWasmDirectInstructionCandidate(op) && !RegionInterpretsInline(op)) ||
++    if ((!IsPpcWasmDirectInstructionCandidate(op) && !RegionInterpretsInline(op) &&
++         !RegionTakesSystemOp(op)) ||
+         ((op.opinfo->flags & FL_USE_FPU) != 0 && !ppc.msr.FP && !t_aot_translating) ||
+         RegionMaySetSo(op))
+       break;
+@@ -15165,6 +15855,7 @@ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock*
+   const PPCAnalyst::CodeOp& last = buffer[prefix - 1];
+   const bool ends_with_branch = last.canEndBlock;
+   WasmFragmentRelocs fragment;
++  fragment.want_split = (DolphinWebDisableMask() & DOLPHIN_WEB_ENABLE_REGION_DIRECT_BRANCHES) != 0;
+   WasmFragmentRelocs* const saved = s_wasm_fragment_relocs;
+   s_wasm_fragment_relocs = &fragment;
+   // allow_interpret_fallback: the ops RegionInterpretsInline let in (0105).
+@@ -15178,7 +15869,28 @@ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock*
+       !std::equal(WASM_BLOCK_LOCALS.begin(), WASM_BLOCK_LOCALS.end(), code.begin()) ||
+       code[n - 3] != 0x41 || code[n - 2] != 0x00 || code[n - 1] != 0x0b)
+     return false;
++  if (fragment.prologue_end < WASM_BLOCK_LOCALS.size() || fragment.prologue_end > n - 3)
++    return false;
++  // The analyzer and the emitter have to agree on the target.
++  if (fragment.split && (!ends_with_branch || last.branchTo != fragment.split_taken))
++    return false;
+   out->start = pc;
++  out->end = last.address + 4;
++  for (u32 i = 0; i < prefix; ++i)
++  {
++    const UGeckoInstruction op = buffer[i].inst;
++    out->writes_lr = out->writes_lr ||
++                     (op.OPCD == 31 && op.SUBOP10 == 467 && DecodeMtsprIndex(op) == SPR_LR);
++  }
++  out->prologue = static_cast<u32>(fragment.prologue_end - WASM_BLOCK_LOCALS.size());
++  out->present = fragment.present_gprs;
++  out->live_in = fragment.present_gprs &
++                 ~GprsAssignedFirst(std::span<const u8>{code}.subspan(
++                     fragment.prologue_end, n - 3 - fragment.prologue_end));
++  out->writes_any_gpr = fragment.writes_any_gpr;
++  out->split = fragment.split;
++  out->split_taken = fragment.split_taken;
++  out->split_fallthrough = last.address + 4;
+   for (u32 i = 0; i < prefix; ++i)
+     out->fpu = out->fpu || (buffer[i].opinfo->flags & FL_USE_FPU) != 0;
+   out->expr.assign(code.begin() + WASM_BLOCK_LOCALS.size(), code.end() - 3);
+@@ -15188,6 +15900,7 @@ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock*
+   out->cycles = fragment.cycles;
+   if (!ends_with_branch)
+   {
++    out->static_next = resume_pc;
+     out->successors.push_back(resume_pc);
+     // The prefix stopped at an instruction the direct tier does not take: it
+     // runs outside the region, which picks up again after it.
+@@ -15214,6 +15927,13 @@ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock*
+       out->successors.push_back(last.address + 4);
+       return true;
+     }
++    // The helper only returns here if the handler came back past the sc.
++    if (inst.OPCD == 17)
++    {
++      out->static_next = last.address + 4;
++      out->successors.push_back(last.address + 4);
++      return true;
++    }
+     out->exits = true;  // sc, rfi, isync, ...: back to the dispatcher
+     return true;
+   }
+@@ -15224,12 +15944,20 @@ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock*
+     out->successors.push_back(last.address + 4);
+   if (inst.OPCD == 18 && last.branchTo != UINT32_MAX)
+     out->jump_target = last.branchTo;
++  if (inst.OPCD == 18 && !inst.LK && last.branchTo != UINT32_MAX)
++    out->static_next = last.branchTo;
+   if (inst.OPCD == 18 && inst.LK && last.branchTo != UINT32_MAX)
+   {
+     out->call = true;
+     out->call_target = last.branchTo;
+     out->call_return = last.address + 4;
+   }
++  if (inst.OPCD == 19 && inst.SUBOP10 == 528 && inst.LK && !conditional)
++  {
++    out->call = true;
++    out->call_computed = true;
++    out->call_return = last.address + 4;
++  }
+   if (inst.OPCD == 19 && inst.SUBOP10 == 16 && !inst.LK)
+   {
+     out->returns = true;
+@@ -15248,7 +15976,8 @@ struct RegionFragment
+     u32 offset;
+     u32 kind;   // 0 import, 1 jump, 2 dispatch, 3 heap site, 4 branch hint (0131),
+                 // 5 call (0142: a `call` to the fragment holding value, else
+-                // the exit stub)
++                // the exit stub), 6 computed call (a bctrl, as a `call` to
++                // the region's dispatch of state.pc)
+     u32 value;  // helper index, target pc, 0, heap: base (bit 0) and form (bit 1),
+                 // hint: 1 if the `if` at offset is likely
+   };
+@@ -15325,10 +16054,53 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     }
+     blocks.push_back(std::move(fb));
+   }
++  // In address order, so that the only backward branches are those of loops.
++  const bool keep_gprs =
++      (DolphinWebDisableMask() & DOLPHIN_WEB_ENABLE_REGION_DIRECT_BRANCHES) != 0;
++  if (keep_gprs)
++  {
++    std::stable_sort(blocks.begin(), blocks.end(),
++                     [](const FragmentBlock& a, const FragmentBlock& b) { return a.start < b.start; });
++  }
+   // Block index by start (0133): the order of the bodies in the fragment.
+   std::unordered_map<u32, u32> index_of;
+   for (u32 i = 0; i < blocks.size(); ++i)
+     index_of.emplace(blocks[i].start, i);
++  // Inline leaves: a short callee without branches runs in the caller's block, which goes
++  // on at LR. Relocs 7 and 8 carry the leaf's range and hash, so rewriting it invalidates
++  // this region.
++  std::vector<std::optional<FragmentBlock>> leaf_of(blocks.size());
++  for (u32 k = 0; keep_gprs && s_inline_leaves && k < blocks.size(); ++k)
++  {
++    FragmentBlock& b = blocks[k];
++    if (!b.call || b.call_computed || index_of.contains(b.call_target))
++      continue;
++    FragmentBlock whole;
++    if (!BuildFragmentBlock(system, b.call_target, b.call_target + 4 * (INLINE_LEAF_WORDS + 1),
++                            &whole) ||
++        !whole.returns || whole.return_fallthrough != UINT32_MAX || whole.writes_lr)
++    {
++      continue;
++    }
++    FragmentBlock leaf;
++    if (whole.end - whole.start > 4 &&
++        (!BuildFragmentBlock(system, whole.start, whole.end - 4, &leaf) ||
++         leaf.end != whole.end - 4 || leaf.exits || leaf.msr_guard || leaf.split || leaf.call ||
++         leaf.returns || leaf.jump_target != UINT32_MAX))
++    {
++      continue;
++    }
++    u64 hash = 0;
++    if (!RegionRangesHash({whole.start, whole.end}, 0, 1, &hash))
++      continue;
++    leaf.start = whole.start;
++    leaf.end = whole.end;
++    leaf.cycles = whole.cycles;
++    b.fpu = b.fpu || leaf.fpu;  // with FP off neither of them can run
++    out->relocs.push_back({whole.end, 7, whole.start});
++    out->relocs.push_back({static_cast<u32>(hash), 8, static_cast<u32>(hash >> 32)});
++    leaf_of[k] = std::move(leaf);
++  }
+ 
+   auto& ppc = system.GetPPCState();
+   const auto base = reinterpret_cast<std::uintptr_t>(&ppc);
+@@ -15443,11 +16215,216 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     highest = std::max(highest, b.start);
+   }
+   const u32 span = (highest - lowest) / 4 + 1;
+-  code.insert(code.end(), {0x02, 0x40});  // block $X: the shared exit (0135)
+-  code.insert(code.end(), {0x03, 0x40});  // loop $L
+-  code.insert(code.end(), {0x02, 0x40});  // block $D
+-  for (u32 i = 0; i < n; ++i)
+-    code.insert(code.end(), {0x02, 0x40});  // block $b(n-1-i)
++  // Each block has a second label, $p, past its GPR loads, for jumps that keep GPRs in
++  // locals:
++  //   end $bk  <GPR loads>  end $pk  <ops and tail>
++  const bool verify_kept =
++      keep_gprs && (DolphinWebDisableMask() & DOLPHIN_WEB_DEBUG_REGION_VERIFY_KEPT_GPRS) != 0;
++  const u32 gpr_offset = static_cast<u32>(reinterpret_cast<std::uintptr_t>(&ppc.gpr[0]) - base);
++  const bool profile_blocks =
++      (DolphinWebDisableMask() & DOLPHIN_WEB_DEBUG_REGION_BLOCK_PROFILE) != 0;
++  // A block that a later one branches back to heads a loop up to loop_last, emitted as:
++  //   end $Ek  <k's GPR loads>  loop $Sk  block .. (labels of its other blocks)
++  //     pc is not k's: <dispatch among those blocks>
++  //     <ops and tail of k>  end $b(k+1) ..  end($Sk)
++  // br $Sk costs one pc compare instead of the head's br_table; other entries use $Ek.
++  constexpr u32 NO_LOOP = UINT32_MAX;
++  std::vector<u32> loop_last(n, NO_LOOP);
++  if (keep_gprs)
++  {
++    const auto goes_to = [&](u32 k, u32 target) {
++      const auto it = index_of.find(target);
++      if (it == index_of.end() || it->second > k)
++        return;
++      u32& last = loop_last[it->second];
++      last = last == NO_LOOP ? k : std::max(last, k);
++    };
++    for (u32 k = 0; k < n; ++k)
++    {
++      if (blocks[k].split)
++      {
++        goes_to(k, blocks[k].split_taken);
++        goes_to(k, blocks[k].split_fallthrough);
++      }
++      else if (blocks[k].static_next != UINT32_MAX)
++      {
++        goes_to(k, blocks[k].static_next);
++      }
++    }
++    for (bool moved = true; moved;)
++    {
++      moved = false;
++      for (u32 h = 0; h < n; ++h)
++      {
++        for (u32 m = h + 1; loop_last[h] != NO_LOOP && m <= loop_last[h]; ++m)
++        {
++          if (loop_last[m] != NO_LOOP && loop_last[m] > loop_last[h])
++          {
++            loop_last[h] = loop_last[m];
++            moved = true;
++          }
++        }
++      }
++    }
++  }
++  // A loop of one block has its own form (self_loop).
++  const auto heads_loop = [&](u32 k) { return loop_last[k] != NO_LOOP && loop_last[k] > k; };
++  // kept[k]: GPR locals matching the state past k's loads and at its end; in a loop
++  // without calls, the GPRs of all its blocks (loop_gprs), except with the x64 shape.
++  // needs[k]: GPR locals that must match the state past k's loads.
++  std::vector<u32> kept(n, 0), loop_gprs(n, 0), needs(n, 0);
++  for (u32 k = 0; k < n; ++k)
++  {
++    kept[k] = blocks[k].present;
++    needs[k] = blocks[k].live_in;
++  }
++  const bool blocks_keep_all = (DolphinWebDisableMask() & DOLPHIN_WEB_ENABLE_REGSHAPE_X64) == 0;
++  for (u32 h = 0; keep_gprs && blocks_keep_all && h < n; ++h)
++  {
++    if (!heads_loop(h))
++      continue;
++    bool calls = false;
++    u32 gprs = 0;
++    for (u32 m = h; m <= loop_last[h]; ++m)
++    {
++      calls = calls || blocks[m].call || blocks[m].writes_any_gpr;
++      gprs |= blocks[m].live_in;
++    }
++    if (calls)
++      continue;
++    loop_gprs[h] = gprs;
++    for (u32 m = h; m <= loop_last[h]; ++m)
++    {
++      kept[m] |= gprs;
++      needs[m] |= gprs;
++    }
++  }
++  // Open labels, innermost last. The depth of a branch is found from here.
++  enum class LabelKind { Exit, Head, Dispatch, Block, PastLoads, LoopEntry, Loop, If };
++  struct Label
++  {
++    LabelKind kind;
++    u32 block;
++  };
++  std::vector<Label> labels;
++  bool label_missing = false;
++  const auto open = [&](u8 opcode, LabelKind kind, u32 block = 0) {
++    code.insert(code.end(), {opcode, 0x40});
++    labels.push_back({kind, block});
++  };
++  const auto close = [&] {
++    code.push_back(0x0b);  // end
++    labels.pop_back();
++  };
++  const auto is_open = [&](LabelKind kind, u32 block = 0) {
++    return std::any_of(labels.begin(), labels.end(),
++                       [&](const Label& l) { return l.kind == kind && l.block == block; });
++  };
++  const auto branch = [&](u8 opcode, LabelKind kind, u32 block = 0) {
++    code.push_back(opcode);
++    for (std::size_t i = labels.size(); i-- > 0;)
++    {
++      if (labels[i].kind == kind && labels[i].block == block)
++      {
++        EmitU32Leb(code, static_cast<u32>(labels.size() - 1 - i));
++        return;
++      }
++    }
++    label_missing = true;
++    EmitU32Leb(code, 0);
++  };
++  const auto depth_of = [&](const Label& label) {
++    for (std::size_t i = labels.size(); i-- > 0;)
++      if (labels[i].kind == label.kind && labels[i].block == label.block)
++        return static_cast<u32>(labels.size() - 1 - i);
++    label_missing = true;
++    return 0u;
++  };
++  // Label that enters block j before its GPR loads: its own, or the entry of the outermost
++  // loop around it that is not open yet. None if j is behind; the head finds it then.
++  const auto entry_of = [&](u32 j) -> std::optional<Label> {
++    for (u32 h = 0; h <= j; ++h)
++    {
++      if (heads_loop(h) && loop_last[h] >= j && !is_open(LabelKind::Loop, h))
++      {
++        if (is_open(LabelKind::LoopEntry, h))
++          return Label{LabelKind::LoopEntry, h};
++        return std::nullopt;
++      }
++    }
++    if (is_open(LabelKind::Block, j))
++      return Label{LabelKind::Block, j};
++    return std::nullopt;
++  };
++  // Opens $b and $p for blocks lo..hi and $E for loops, the first block innermost.
++  const auto open_labels = [&](u32 lo, u32 hi) {
++    std::vector<u32> firsts;
++    for (u32 i = lo; i <= hi; i = heads_loop(i) ? loop_last[i] + 1 : i + 1)
++      firsts.push_back(i);
++    for (auto it = firsts.rbegin(); it != firsts.rend(); ++it)
++    {
++      if (heads_loop(*it))
++      {
++        open(0x02, LabelKind::LoopEntry, *it);
++        continue;
++      }
++      if (keep_gprs)
++        open(0x02, LabelKind::PastLoads, *it);
++      open(0x02, LabelKind::Block, *it);
++    }
++  };
++  // br_table to the pc's block, or a br_if chain when starts are sparse; other pcs go to $D.
++  const auto emit_dispatch = [&](u32 lo, u32 hi) {
++    u32 low = UINT32_MAX, high = 0;
++    for (u32 i = lo; i <= hi; ++i)
++    {
++      low = std::min(low, blocks[i].start);
++      high = std::max(high, blocks[i].start);
++    }
++    const u32 width = (high - low) / 4 + 1;
++    const u32 otherwise = depth_of({LabelKind::Dispatch, 0});
++    const auto depth_to = [&](u32 i) {
++      const auto entry = entry_of(i);
++      label_missing = label_missing || !entry;
++      return entry ? depth_of(*entry) : 0u;
++    };
++    if (width <= 4 * (hi - lo + 1))
++    {
++      // Rotating (pc - low) right by 2 sends an unaligned or lower pc past the table, to $D.
++      std::vector<u32> table(width, otherwise);
++      for (u32 i = lo; i <= hi; ++i)
++        table[(blocks[i].start - low) / 4] = depth_to(i);
++      EmitLocalGet(code, WASM_FRAGMENT_PC_LOCAL);
++      EmitI32Const(code, low);
++      code.push_back(0x6b);  // i32.sub
++      EmitI32Const(code, 2);
++      code.push_back(0x78);  // i32.rotr
++      code.push_back(0x0e);  // br_table
++      EmitU32Leb(code, width);
++      for (const u32 depth : table)
++        EmitU32Leb(code, depth);
++      EmitU32Leb(code, otherwise);
++      return;
++    }
++    for (u32 i = lo; i <= hi; ++i)
++    {
++      EmitLocalGet(code, WASM_FRAGMENT_PC_LOCAL);
++      EmitI32Const(code, blocks[i].start);
++      code.push_back(0x46);  // i32.eq
++      code.push_back(0x0d);  // br_if $bi
++      EmitU32Leb(code, depth_to(i));
++    }
++    code.insert(code.end(), {0x0c});  // br $D
++    EmitU32Leb(code, otherwise);
++  };
++  out->entries.push_back(entry_pc);
++  for (const auto& b : blocks)
++    if (b.start != entry_pc)
++      out->entries.push_back(b.start);
++  open(0x02, LabelKind::Exit);      // block $X: the shared exit (0135)
++  open(0x03, LabelKind::Head);      // loop $L
++  open(0x02, LabelKind::Dispatch);  // block $D
++  open_labels(0, n - 1);
+   if (has_fpu)
+   {
+     // 0157: FP off and pc at a block holding an FPU op: return 1 there.
+@@ -15491,77 +16468,167 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     code.push_back(0x0f);  // return
+     code.insert(code.end(), {0x0b, 0x0b});  // end $no; end (if)
+   }
+-  if (span <= 4 * n)
+-  {
+-    // (pc - lowest) rotated right by 2: a pc not on a word, or below the
+-    // lowest start, is past the table and takes the default ($D).
+-    std::vector<u32> table(span, n);
+-    for (u32 i = 0; i < n; ++i)
+-      table[(blocks[i].start - lowest) / 4] = i;
+-    EmitLocalGet(code, WASM_FRAGMENT_PC_LOCAL);
+-    EmitI32Const(code, lowest);
+-    code.push_back(0x6b);  // i32.sub
+-    EmitI32Const(code, 2);
+-    code.push_back(0x78);  // i32.rotr
+-    code.push_back(0x0e);  // br_table
+-    EmitU32Leb(code, span);
+-    for (const u32 depth : table)
+-      EmitU32Leb(code, depth);
+-    EmitU32Leb(code, n);
+-  }
+-  else
+-  {
+-    for (u32 i = 0; i < n; ++i)
+-    {
+-      EmitLocalGet(code, WASM_FRAGMENT_PC_LOCAL);
+-      EmitI32Const(code, blocks[i].start);
+-      code.push_back(0x46);  // i32.eq
+-      code.push_back(0x0d);  // br_if $bi
+-      EmitU32Leb(code, i);
+-    }
+-    code.insert(code.end(), {0x0c});  // br $D
+-    EmitU32Leb(code, n);
+-  }
+-  for (u32 k = 0; k < n; ++k)
+-  {
++  emit_dispatch(0, n - 1);
++  // A bl within the fragment is a jump, so its blr finds the continuation through the head.
++  const bool calls_within = std::any_of(blocks.begin(), blocks.end(), [&](const FragmentBlock& b) {
++    return b.call && !b.call_computed && index_of.contains(b.call_target);
++  });
++  const auto emit_rest = [&](u32 k) {
+     const auto& b = blocks[k];
+-    code.push_back(0x0b);  // end $bk: body k
+-    out->entries.push_back(b.start);
+     const auto load_msr = [&] {
+       EmitLocalGet(code, 0);
+       code.insert(code.end(), {0x28, 0x02});  // i32.load msr
+       EmitU32Leb(code, static_cast<u32>(reinterpret_cast<std::uintptr_t>(&ppc.msr) - base));
+     };
++    // GPR locals match the state at a block's end, so a block that branches to itself can
++    // loop past its loads.
++    const bool self_loop = b.split && b.split_taken == b.start && !heads_loop(k);
++    const u32 cut = keep_gprs ? b.prologue : 0;  // bytes of expr before $pk
+     if (b.msr_guard)
+     {
+       load_msr();
+       EmitLocalSet(code, WASM_FRAME_MSR_LOCAL);
+     }
+-    const u32 at = static_cast<u32>(code.size());
+-    code.insert(code.end(), b.expr.begin(), b.expr.end());
+-    for (const auto& reloc : b.relocs)
++    if (self_loop)
++      open(0x03, LabelKind::Loop, k);  // loop $S
++    if (profile_blocks)
+     {
+-      if (reloc.name == WASM_HINT_LIKELY || reloc.name == WASM_HINT_UNLIKELY)
++      // profile.pc = start; profile.runs[slot] += 1, at this core's own addresses.
++      const auto address = [](const u32* field) {
++        return static_cast<u32>(reinterpret_cast<std::uintptr_t>(field));
++      };
++      const u32 runs =
++          address(&s_region_block_profile.runs[(b.start >> 2) % RegionBlockProfile::SLOTS]);
++      EmitI32Const(code, address(&s_region_block_profile.pc));
++      EmitI32Const(code, b.start);
++      code.insert(code.end(), {0x36, 0x02, 0x00});  // i32.store
++      EmitI32Const(code, runs);
++      EmitI32Const(code, runs);
++      code.insert(code.end(), {0x28, 0x02, 0x00});  // i32.load
++      EmitI32Const(code, 1);
++      code.insert(code.end(), {0x6a, 0x36, 0x02, 0x00});  // i32.add; i32.store
++    }
++    const auto emit_expr = [&](const FragmentBlock& x, u32 from) {
++      const u32 at = static_cast<u32>(code.size());
++      code.insert(code.end(), x.expr.begin() + from, x.expr.end());
++      for (const auto& reloc : x.relocs)
+       {
+-        out->relocs.push_back({at + static_cast<u32>(reloc.offset), 4,
+-                               reloc.name == WASM_HINT_LIKELY ? 1u : 0u});
+-        continue;
++        label_missing = label_missing || reloc.offset < from;  // the loads have no relocs
++        const u32 offset = at + static_cast<u32>(reloc.offset) - from;
++        if (reloc.name == WASM_HINT_LIKELY || reloc.name == WASM_HINT_UNLIKELY)
++        {
++          out->relocs.push_back({offset, 4, reloc.name == WASM_HINT_LIKELY ? 1u : 0u});
++          continue;
++        }
++        const auto heap = std::find(WASM_HEAP_SITE_NAMES.begin(), WASM_HEAP_SITE_NAMES.end(),
++                                    reloc.name);
++        if (heap != WASM_HEAP_SITE_NAMES.end())
++        {
++          out->relocs.push_back({offset, 3, static_cast<u32>(heap - WASM_HEAP_SITE_NAMES.begin())});
++          continue;
++        }
++        const auto it = std::find(WASM_IMPORT_NAMES.begin(), WASM_IMPORT_NAMES.end(), reloc.name);
++        out->relocs.push_back({offset, 0, static_cast<u32>(it - WASM_IMPORT_NAMES.begin())});
+       }
+-      const auto heap = std::find(WASM_HEAP_SITE_NAMES.begin(), WASM_HEAP_SITE_NAMES.end(),
+-                                  reloc.name);
+-      if (heap != WASM_HEAP_SITE_NAMES.end())
++    };
++    emit_expr(b, cut);
++    const auto fp_allows = [&](u32 j) { return b.fpu || !blocks[j].fpu; };  // 0157
++    const auto verify_kept_gprs = [&](u32 gprs) {
++      for (u32 i = 0; verify_kept && i < 32; ++i)
+       {
+-        out->relocs.push_back({at + static_cast<u32>(reloc.offset), 3,
+-                               static_cast<u32>(heap - WASM_HEAP_SITE_NAMES.begin())});
+-        continue;
++        if (((gprs >> i) & 1) == 0)
++          continue;
++        EmitLocalGet(code, WASM_GPR_LOCAL_BASE + i);
++        load_field(gpr_offset + 4 * i);
++        code.insert(code.end(), {0x47, 0x04, 0x40, 0x00, 0x0b});  // i32.ne; if; unreachable; end
+       }
+-      const auto it = std::find(WASM_IMPORT_NAMES.begin(), WASM_IMPORT_NAMES.end(), reloc.name);
+-      out->relocs.push_back({at + static_cast<u32>(reloc.offset), 0,
+-                             static_cast<u32>(it - WASM_IMPORT_NAMES.begin())});
++    };
++    // Label to reach block j keeping this block's GPRs in locals if possible: the loop that j
++    // heads, or j past its loads. None if j is behind.
++    const auto way_to = [&](u32 j) -> std::optional<Label> {
++      if (heads_loop(j) && is_open(LabelKind::Loop, j))
++        return Label{LabelKind::Loop, j};
++      if (j <= k)
++        return std::nullopt;
++      if (is_open(LabelKind::PastLoads, j))
++        return Label{LabelKind::PastLoads, j};
++      return entry_of(j);
++    };
++    // Past its loads, the target still needs the GPRs that this block does not have.
++    const auto leave_by = [&](const Label& way) {
++      if (way.kind == LabelKind::Loop || way.kind == LabelKind::PastLoads)
++      {
++        for (u32 i = 0; i < 32; ++i)
++          if (((needs[way.block] & ~kept[k]) >> i) & 1)
++            EmitLoadStateToLocal(code, gpr_offset + 4 * i, WASM_GPR_LOCAL_BASE + i);
++        verify_kept_gprs(needs[way.block] & kept[k]);
++      }
++      branch(0x0c, way.kind, way.block);
++    };
++    // Catches a load left out by mistake and a write that was not stored.
++    verify_kept_gprs(b.present);
++    if (b.split)
++    {
++      // Each arm leaves if the cycles ran out, else goes straight to its successor.
++      EmitLocalGet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++      EmitI32Const(code, b.cycles);
++      code.push_back(0x6b);  // i32.sub
++      EmitLocalSet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++      const auto arm = [&](u32 target) {
++        EmitI32Const(code, target);
++        EmitLocalSet(code, WASM_FRAME_PC_LOCAL);
++        EmitI32Const(code, target);
++        EmitLocalSet(code, WASM_FRAME_NPC_LOCAL);
++        EmitLocalGet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++        EmitI32Const(code, 0);
++        code.push_back(0x4c);  // i32.le_s
++        out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // out of cycles: unlikely
++        branch(0x0d, LabelKind::Exit);  // br_if $X
++        const auto it = index_of.find(target);
++        if (it == index_of.end())
++        {
++          flush_frame();
++          EmitLocalGet(code, 0);
++          reloc_site(2, 0);
++          return;
++        }
++        const u32 j = it->second;
++        if (j == k && self_loop)
++        {
++          verify_kept_gprs(kept[k]);
++          branch(0x0c, LabelKind::Loop, k);  // br $S
++          return;
++        }
++        if (fp_allows(j))
++        {
++          if (const auto way = way_to(j))
++          {
++            leave_by(*way);
++            return;
++          }
++        }
++        else if (const auto entry = j > k ? entry_of(j) : std::nullopt)
++        {
++          // Enter a block with FPU ops only with FP on, else go through the head.
++          EmitLocalGet(code, WASM_FRAME_FP_OFF_LOCAL);
++          code.push_back(0x45);  // i32.eqz
++          branch(0x0d, entry->kind, entry->block);  // br_if $bj
++        }
++        EmitI32Const(code, 0);
++        EmitLocalSet(code, WASM_FRAME_RETURNING_LOCAL);
++        branch(0x0c, LabelKind::Head);  // br $L: the head
++      };
++      EmitLocalGet(code, WASM_SPLIT_TEST_LOCAL);
++      open(0x04, LabelKind::If);
++      arm(b.split_taken);
++      code.push_back(0x05);  // else
++      arm(b.split_fallthrough);
++      close();
++      code.push_back(0x00);  // unreachable: both arms left
++      if (self_loop)
++        close();  // end $S
++      return;
+     }
+-    // Inside body k: $b(k+1) .. $b(n-1) at depths 0 .. n-2-k, then $D, $L
+-    // and $X.
+-    const u32 exit_depth = n - k + 1;
+     // pc = npc; downcount -= cycles; out of cycles: the shared exit (locals,
+     // 0135).
+     EmitLocalGet(code, WASM_FRAME_NPC_LOCAL);
+@@ -15574,8 +16641,14 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     EmitI32Const(code, 0);
+     code.push_back(0x4c);  // i32.le_s
+     out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // downcount out: unlikely
+-    code.push_back(0x0d);  // br_if $X
+-    EmitU32Leb(code, exit_depth);
++    branch(0x0d, LabelKind::Exit);  // br_if $X
++    // A single successor: no pc to compare.
++    std::optional<Label> straight;
++    if (const auto next = keep_gprs ? index_of.find(b.static_next) : index_of.end();
++        next != index_of.end() && fp_allows(next->second))
++    {
++      straight = way_to(next->second);
++    }
+     if (b.msr_guard)
+     {
+       // 0183: a MSR bit other than EE changed (or an exception was taken):
+@@ -15592,6 +16665,26 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       code.push_back(0x0f);  // return
+       code.push_back(0x0b);  // end
+     }
++    // After a call the GPRs have to be loaded again, because the callee wrote the state.
++    const auto go_on_after_call = [&] {
++      const auto it = index_of.find(b.call_return);
++      const auto entry = it != index_of.end() && it->second > k ? entry_of(it->second) : std::nullopt;
++      if (entry && fp_allows(it->second))
++      {
++        branch(0x0c, entry->kind, entry->block);  // br $bj
++        return;
++      }
++      if (entry)
++      {
++        // Enter a block with FPU ops only with FP on, else go through the head.
++        EmitLocalGet(code, WASM_FRAME_FP_OFF_LOCAL);
++        code.push_back(0x45);  // i32.eqz
++        branch(0x0d, entry->kind, entry->block);  // br_if $bj
++      }
++      EmitI32Const(code, 0);
++      EmitLocalSet(code, WASM_FRAME_RETURNING_LOCAL);
++      branch(0x0c, LabelKind::Head);  // br $L: the head
++    };
+     if (b.exits)
+     {
+       // Not through $X: V8 lays a block out of line only when all its
+@@ -15600,11 +16693,38 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       EmitI32Const(code, 0);
+       code.push_back(0x0f);  // return
+     }
+-    else if (b.call && !index_of.contains(b.call_target))
++    else if (leaf_of[k])
++    {
++      // Load the GPRs the leaf reads, run it (it stores its writes) and set the continuation.
++      const FragmentBlock& leaf = *leaf_of[k];
++      if (!leaf.expr.empty())
++      {
++        for (u32 i = 0; i < 32; ++i)
++          if ((leaf.live_in >> i) & 1)
++            EmitLoadStateToLocal(code, gpr_offset + 4 * i, WASM_GPR_LOCAL_BASE + i);
++        emit_expr(leaf, leaf.prologue);
++      }
++      EmitI32Const(code, b.call_return);
++      EmitLocalSet(code, WASM_FRAME_PC_LOCAL);
++      EmitI32Const(code, b.call_return);
++      EmitLocalSet(code, WASM_FRAME_NPC_LOCAL);
++      EmitLocalGet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++      EmitI32Const(code, leaf.cycles);
++      code.push_back(0x6b);  // i32.sub
++      code.push_back(0x22);  // local.tee
++      EmitU32Leb(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++      EmitI32Const(code, 0);
++      code.push_back(0x4c);  // i32.le_s
++      out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // out of cycles: unlikely
++      branch(0x0d, LabelKind::Exit);  // br_if $X
++      go_on_after_call();
++    }
++    else if (b.call && (b.call_computed || !index_of.contains(b.call_target)))
+     {
+       // 0142: a guest call is a wasm `call` (the callee's fragment in this
+       // module, else the exit stub, which chains on), so the guest return
+-      // is a wasm return the host predicts. Past REGION_CALL_DEPTH calls a
++      // is a wasm return the host predicts. A bctrl calls the region's dispatch
++      // of state.pc the same way. Past REGION_CALL_DEPTH calls a
+       // return_call, as before. The callee returns 3 from its blr: when
+       // state.pc is this call's continuation it goes on here; any other
+       // code, or another pc, is passed up (0 always means "continue at
+@@ -15626,7 +16746,10 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       code.insert(code.end(), {0x04, 0x40});  // if
+       count(4);
+       EmitLocalGet(code, 0);
+-      reloc_site(1, b.call_target);
++      if (b.call_computed)
++        reloc_site(2, 0);
++      else
++        reloc_site(1, b.call_target);
+       code.push_back(0x0b);  // end
+       add_field(call_depth_offset, 1);
+       // Harness counters (region_call_stats_on): calls, depth reached.
+@@ -15646,7 +16769,10 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       code.push_back(0x0b);  // end
+       EmitLocalGet(code, 0);
+       code.push_back(0x10);  // call
+-      out->relocs.push_back({static_cast<u32>(code.size()), 5, b.call_target});
++      if (b.call_computed)
++        out->relocs.push_back({static_cast<u32>(code.size()), 6, 0});
++      else
++        out->relocs.push_back({static_cast<u32>(code.size()), 5, b.call_target});
+       EmitPaddedU32Leb(code, 0);
+       add_field(call_depth_offset, -1);
+       code.push_back(0x22);  // local.tee
+@@ -15673,29 +16799,7 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       EmitI32Const(code, b.call_return);
+       EmitLocalSet(code, WASM_FRAME_NPC_LOCAL);
+       EmitLoadStateToLocal(code, downcount_offset, WASM_FRAME_DOWNCOUNT_LOCAL);
+-      const auto it = index_of.find(b.call_return);
+-      const bool direct = it != index_of.end() && it->second > k;
+-      if (direct && (b.fpu || !blocks[it->second].fpu))
+-      {
+-        code.push_back(0x0c);  // br $bj
+-        EmitU32Leb(code, it->second - k - 1);
+-      }
+-      else
+-      {
+-        if (direct)
+-        {
+-          // 0157: into a block with FPU ops from one without: only with FP
+-          // on, else through the head.
+-          EmitLocalGet(code, WASM_FRAME_FP_OFF_LOCAL);
+-          code.push_back(0x45);  // i32.eqz
+-          code.push_back(0x0d);  // br_if $bj
+-          EmitU32Leb(code, it->second - k - 1);
+-        }
+-        EmitI32Const(code, 0);
+-        EmitLocalSet(code, WASM_FRAME_RETURNING_LOCAL);
+-        code.push_back(0x0c);  // br $L: the head
+-        EmitU32Leb(code, n - k);
+-      }
++      go_on_after_call();
+     }
+     else if (b.jump_target != UINT32_MAX && !index_of.contains(b.jump_target))
+     {
+@@ -15703,6 +16807,10 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       EmitLocalGet(code, 0);
+       reloc_site(1, b.jump_target);
+     }
++    else if (straight)
++    {
++      leave_by(*straight);
++    }
+     else
+     {
+       std::vector<u32> later;
+@@ -15715,18 +16823,30 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       }
+       for (const u32 j : later)
+       {
++        const auto entry = entry_of(j);
++        if (!entry)
++          continue;
+         EmitLocalGet(code, WASM_FRAGMENT_PC_LOCAL);
+         EmitI32Const(code, blocks[j].start);
+         code.push_back(0x46);  // i32.eq
+-        if (!b.fpu && blocks[j].fpu)
++        if (!fp_allows(j))
+         {
+           // 0157: into a block with FPU ops from one without: only with FP
+           // on, else through the head.
+           EmitLocalGet(code, WASM_FRAME_FP_OFF_LOCAL);
+           code.insert(code.end(), {0x45, 0x71});  // i32.eqz; i32.and
+         }
+-        code.push_back(0x0d);  // br_if $bj
+-        EmitU32Leb(code, j - k - 1);
++        branch(0x0d, entry->kind, entry->block);  // br_if $bj
++      }
++      // Return 3 to the calling wasm call: the head would search for a pc this fragment lacks.
++      if (b.returns && b.return_fallthrough == UINT32_MAX && !calls_within)
++      {
++        depth_get();
++        out->relocs.push_back({static_cast<u32>(code.size()), 4, 1});  // under a call: likely
++        code.insert(code.end(), {0x04, 0x40});  // if
++        flush_frame();
++        EmitI32Const(code, 3);
++        code.insert(code.end(), {0x0f, 0x0b});  // return 3; end
+       }
+       // 0142: a taken bclr marks its way to the head as a guest return (a
+       // conditional one is taken when pc is not its fall-through).
+@@ -15741,10 +16861,44 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+         EmitI32Const(code, b.returns ? 1 : 0);
+       }
+       EmitLocalSet(code, WASM_FRAME_RETURNING_LOCAL);
+-      code.push_back(0x0c);  // br $L: the head
+-      EmitU32Leb(code, n - k);
++      branch(0x0c, LabelKind::Head);  // br $L: the head
+     }
+-  }
++  };
++  const auto emit_bodies = [&](auto&& self, u32 lo, u32 hi) -> void {
++    for (u32 k = lo; k <= hi;)
++    {
++      const auto& b = blocks[k];
++      close();  // end $bk (a loop: $Ek)
++      for (u32 i = 0; keep_gprs && i < 32; ++i)
++        if ((needs[k] >> i) & 1)
++          EmitLoadStateToLocal(code, gpr_offset + 4 * i, WASM_GPR_LOCAL_BASE + i);
++      if (!heads_loop(k))
++      {
++        if (keep_gprs)
++          close();  // end $pk
++        emit_rest(k);
++        k += 1;
++        continue;
++      }
++      const u32 last = loop_last[k];
++      open(0x03, LabelKind::Loop, k);  // loop $Sk
++      open_labels(k + 1, last);
++      EmitLocalGet(code, WASM_FRAGMENT_PC_LOCAL);
++      EmitI32Const(code, b.start);
++      code.push_back(0x47);  // i32.ne
++      out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // into the loop: unlikely
++      open(0x04, LabelKind::If);
++      emit_dispatch(k + 1, last);
++      close();
++      emit_rest(k);
++      self(self, k + 1, last);
++      close();  // end $Sk
++      k = last + 1;
++    }
++  };
++  emit_bodies(emit_bodies, 0, n - 1);
++  if (label_missing)
++    return false;
+   code.push_back(0x0b);  // end $D: no block of this fragment
+   flush_frame();
+   // 0142: a guest return to a pc this fragment does not hold, under a wasm
+@@ -15769,6 +16923,11 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+ }
+ }  // namespace
+ 
++extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_AotInlineLeavesForTest(int enabled)
++{
++  s_inline_leaves = enabled != 0;
++}
++
+ extern "C" EMSCRIPTEN_KEEPALIVE const char* DolphinWeb_JitHelperName(u32 index)
+ {
+   return index < WASM_IMPORT_NAMES.size() ? WASM_IMPORT_NAMES[index] : nullptr;
+@@ -15837,7 +16996,9 @@ namespace
+ // psq_st float pairs in v128. 36 (0157): regions run with MSR.FP clear,
+ // blocks with FPU ops checked at the head. 37 (0196): the four per-game
+ // call imports are gone (a bl to those addresses is an ordinary call).
+-constexpr u32 AOT_COMPILER_VERSION = 37;
++// 38-51: the fork's translator changes (direct branches, GPRs in locals across blocks,
++// wasm loops, inline leaves, MEM2, gather pipe and system ops in regions).
++constexpr u32 AOT_COMPILER_VERSION = 51;
+ constexpr u32 AOT_MAX_FRAGMENT_BYTES = 1u << 20;
+ thread_local std::vector<u32> t_aot_out;
+ u8* s_aot_ram = nullptr;
+@@ -15918,7 +17079,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE const u32* DolphinWeb_AotTranslate(u32 entry_pc,
+ 
+   RegionFragment fragment;
+   t_disable_mask_override = true;
+-  t_disable_mask = mask;
++  t_disable_mask = mask & ~(AOT_KEY_FPRF | AOT_KEY_FUSED_MADD);
+   t_aot_translating = true;
+   PPCAnalyst::g_instruction_reader = AotReadInstruction;
+   const bool built = BuildRegionFragment(Core::System::GetInstance(), entry_pc, range_span,
+@@ -16033,11 +17194,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_AotKeyParts(u32* out)
+ {
+   out[0] = AOT_COMPILER_VERSION;
+   // Bit 31 (no disable bit uses it): FPRF on (patch 0121), regions translated
+-  // with and without it never share a cache entry. Bit 30: fused relaxed_madd
+-  // (patch 0129), likewise.
++  // with and without it never share a cache entry. Bit 2: fused relaxed_madd (patch
++  // 0129), likewise. Not bit 30, which turns direct MEM2 access off in the translator.
+   out[1] = s_dolphin_web_disable_mask.load(std::memory_order_relaxed) |
+-           (PowerPC::g_fprf_emulation.load(std::memory_order_relaxed) ? 1u << 31 : 0u) |
+-           (s_fused_madd.load(std::memory_order_relaxed) ? 1u << 30 : 0u);
++           (PowerPC::g_fprf_emulation.load(std::memory_order_relaxed) ? AOT_KEY_FPRF : 0u) |
++           (s_fused_madd.load(std::memory_order_relaxed) ? AOT_KEY_FUSED_MADD : 0u);
+ }
+ 
+ // {LE, FE0, FE1, LSQE off}: region entries the 0121 guards refused (counted
+@@ -16093,6 +17254,19 @@ extern "C" EMSCRIPTEN_KEEPALIVE u32 DolphinWeb_AotTestSetUp()
+   return static_cast<u32>(reinterpret_cast<std::uintptr_t>(&system.GetPPCState()));
+ }
+ 
++// Gather pipe of the test CPU, as {u32 base, u32 count}. `reset` empties it first.
++extern "C" EMSCRIPTEN_KEEPALIVE u32 DolphinWeb_AotTestGatherPipe(int reset)
++{
++  auto& system = Core::System::GetInstance();
++  if (reset)
++    system.GetGPFifo().Init();
++  const auto& ppc = system.GetPPCState();
++  static u32 out[2];
++  out[0] = static_cast<u32>(reinterpret_cast<std::uintptr_t>(ppc.gather_pipe_base_ptr));
++  out[1] = static_cast<u32>(ppc.gather_pipe_ptr - ppc.gather_pipe_base_ptr);
++  return static_cast<u32>(reinterpret_cast<std::uintptr_t>(out));
++}
++
+ extern "C" EMSCRIPTEN_KEEPALIVE u32 DolphinWeb_AotTestRam()
+ {
+   return static_cast<u32>(
+diff --git a/Source/Core/Core/PowerPC/MMU.cpp b/Source/Core/Core/PowerPC/MMU.cpp
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -601,9 +601,6 @@ std::optional<ReadResult<u32>> MMU::HostTryReadInstruction(const Core::CPUThread
+ 
+ void MMU::Memcheck(u32 address, u64 var, bool write, size_t size)
+ {
+-  if (!m_power_pc.GetMemChecks().HasAny())
+-    return;
+-
+   TMemCheck* mc = m_power_pc.GetMemChecks().GetMemCheck(address, size);
+   if (mc == nullptr)
+     return;
+@@ -639,7 +636,9 @@ template <std::unsigned_integral T>
+ T MMU::Read(const u32 address)
+ {
+   T var = ReadFromHardware<XCheckTLBFlag::Read, T>(address);
+-  Memcheck(address, var, false, sizeof(T));
++  // Every load and store outside the JIT's fast paths comes through here.
++  if (m_power_pc.GetMemChecks().HasAny())
++    Memcheck(address, var, false, sizeof(T));
+   return var;
+ }
+ template u8 MMU::Read<u8>(const u32 address);
+@@ -695,7 +694,8 @@ template std::optional<ReadResult<u64>> MMU::HostTryRead<u64>(const Core::CPUThr
+ template <std::unsigned_integral T>
+ void MMU::Write(const Common::MakeAtLeastU32<T> var, const u32 address)
+ {
+-  Memcheck(address, var, true, sizeof(T));
++  if (m_power_pc.GetMemChecks().HasAny())
++    Memcheck(address, var, true, sizeof(T));
+   WriteToHardware<XCheckTLBFlag::Write>(address, var, sizeof(T));
+ }
+ template void MMU::Write<u8>(const u32 var, const u32 address);
+@@ -704,7 +704,8 @@ template void MMU::Write<u32>(const u32 var, const u32 address);
+ template <>
+ void MMU::Write<u64>(const u64 var, const u32 address)
+ {
+-  Memcheck(address, var, true, 8);
++  if (m_power_pc.GetMemChecks().HasAny())
++    Memcheck(address, var, true, 8);
+   WriteToHardware<XCheckTLBFlag::Write>(address, static_cast<u32>(var >> 32), 4);
+   WriteToHardware<XCheckTLBFlag::Write>(address + sizeof(u32), static_cast<u32>(var), 4);
+ }
+diff --git a/Source/Core/Core/PowerPC/PowerPC.h b/Source/Core/Core/PowerPC/PowerPC.h
+--- a/Source/Core/Core/PowerPC/PowerPC.h
++++ b/Source/Core/Core/PowerPC/PowerPC.h
+@@ -209,6 +209,20 @@ struct PowerPCState
+   u32 region_call_stats_on = 0;
+   std::array<u32, 6> region_call_stats{};
+ 
++  // Region chaining cache, read by the region modules. `handle` is the table index to
++  // tail-call for `pc` while `epoch` is current. Zeroed links match nothing.
++  struct RegionLink
++  {
++    u32 tag = 0;
++    s32 handle = 0;
++    u32 epoch = 0;
++    u32 unused = 0;
++  };
++  static constexpr u32 REGION_LINKS = 32768;
++  static constexpr u32 REGION_LINKS_OFF = 0;
++  u32 region_link_epoch = REGION_LINKS_OFF;
++  std::array<RegionLink, REGION_LINKS> region_links{};
++
+   void UpdateCR1()
+   {
+     cr.SetField(1, (fpscr.FX << 3) | (fpscr.FEX << 2) | (fpscr.VX << 1) | fpscr.OX);

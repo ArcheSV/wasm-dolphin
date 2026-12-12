@@ -214,3 +214,13 @@ test("page side: per-button tap counts, 4 bits each, added and saturated", () =>
   assert.equal(v[b + SLOT.TAPS] & 0xf, DIRECT_PAD_MAX_TAPS);
   assert.equal((v[b + SLOT.TAPS] >>> 4) & 0xf, 0, "no carry into B");
 });
+
+test("page side reads each controller's motor from its own slot", () => {
+  const memory = new SharedArrayBuffer(4096);
+  const pad = new DirectPad(memory, 512, DIRECT_PAD_LAYOUT);
+  const v = new Int32Array(memory, 512);
+  v[SLOT.WII_RUMBLE] = 1;                 // Wii Remote 1
+  v[DIRECT_PAD_SLOTS + SLOT.RUMBLE] = 1;  // the GameCube controller of port 1
+  assert.deepEqual([pad.read(0).rumble, pad.read(0).wiiRumble], [0, 1]);
+  assert.deepEqual([pad.read(1).rumble, pad.read(1).wiiRumble], [1, 0]);
+});

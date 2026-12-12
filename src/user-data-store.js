@@ -33,7 +33,8 @@
 // consecutive scans saw the same size and mtime.
 
 export const USER_DATA_ROOT = "/dolphin-user";
-export const USER_DATA_INCLUDE = Object.freeze(["GC", "StateSaves"]);
+// The rest of the Wii's NAND is rebuilt on each boot.
+export const USER_DATA_INCLUDE = Object.freeze(["GC", "StateSaves", "Wii/title"]);
 export const WRITER_LOCK_NAME = "wasm-dolphin.user-data.writer.v1";
 export const RECORD_MAGIC = "SLNUSR01";
 export const RECORD_HEADER_BYTES = 48;

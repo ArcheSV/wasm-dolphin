@@ -1,7 +1,7 @@
 {
   "version": 1,
   "about": "Keys of Dolphin's per-game settings (vendor/dolphin/Data/Sys/GameSettings) that the core build keeps and embeds at /dolphin-sys/GameSettings (tools/gamesettings-filter.mjs). Every other key is left out: add one only with its reason and, when it can change speed or what the game shows, a measurement.",
-  "discIds": "^[GDPU]",
+  "discIds": "^[GDPURS]",
   "keys": [
     {
       "section": "Core",
@@ -30,8 +30,14 @@
     {
       "section": "Video_Hacks",
       "key": "EFBAccessEnable",
-      "why": "Correctness: True lets the CPU read the EFB (peeks: colour and depth under the cursor, lens flares, picking). Off, every peek is skipped and reads 0 on any backend. Under video=wgpu peeks read back through the staging texture (0093); software reads its own EFB.",
+      "why": "Correctness: True lets the CPU read the EFB (peeks: colour and depth under the cursor, lens flares, picking). Off, every peek is skipped and reads 0 on any backend: a Wii game that reads the depth under the pointer then neither picks up what the pointer is on nor aims where it points. Under video=wgpu peeks read back through the staging texture (0093); software reads its own EFB.",
       "measured": "No effect on the measurement disc (none of its INIs is kept). Peeks cost a staging readback per 64-pixel tile touched (cached until the next draw), only in the 14 GameCube discs that set it."
+    },
+    {
+      "section": "Video_Hacks",
+      "key": "EFBAccessDeferInvalidation",
+      "why": "Speed, for the games whose INI sets it with EFBAccessEnable (two Wii platformers that peek under the pointer every frame): the peek cache is dropped once per frame instead of at every change of the EFB, so a game that peeks under the pointer every frame reads each tile back once a frame, not once per draw.",
+      "measured": "The first of those platformers, its hub scene with the pointer on screen, video=wgpu + aot=1, 2026-11-12: with EFB access on and every readback awaited, 76-81 % capped (three waits of about 2.5 ms a frame); with this key and the stale reads it allows (WebGPUStagingTexture, a tile copied once a frame at most), 100 % capped and 99-104 % uncapped, against 107-117 % with EFB access off. About 20 tile copies a frame. The pointer picks items up again."
     },
     {
       "section": "Video_Hacks",

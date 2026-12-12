@@ -15,6 +15,7 @@
 //                       the exit stub when targetPc is outside the region
 //            "dispatch" return_call to the region dispatcher (blr, bctr),
 //                       state.pc already written
+//            "callDispatch" the same for a bctrl, as a `call` that returns here
 //            "heap"     a 5-byte padded LEB holding the host address of the
 //                       emulated RAM or L1 (`name`, one of REGION_HEAP_NAMES):
 //                       the immediate of an i32.const (`form` "const", signed
@@ -43,7 +44,7 @@
 export const REGION_HEAP_NAMES = Object.freeze(["ram_base", "l1_base"]);
 
 const TYPE_STATE = 0; // (i32) -> i32: dispatcher, stub, fragments
-const OP = { localGet: 0x20, localSet: 0x21, localTee: 0x22, call: 0x10, i32Load: 0x28, i32Const: 0x41, i32Eq: 0x46, i32LtU: 0x49, i32And: 0x71, i32Mul: 0x6c, i32ShrU: 0x76, block: 0x02, if: 0x04, brIf: 0x0d, brTable: 0x0e, end: 0x0b, return: 0x0f, returnCall: 0x12, returnCallIndirect: 0x13 };
+const OP = { localGet: 0x20, localSet: 0x21, localTee: 0x22, call: 0x10, i32Load: 0x28, i32Const: 0x41, i32Eqz: 0x45, i32Eq: 0x46, i32LtU: 0x49, i32Add: 0x6a, i32And: 0x71, i32Or: 0x72, i32Mul: 0x6c, i32Shl: 0x74, i32ShrU: 0x76, block: 0x02, if: 0x04, brIf: 0x0d, brTable: 0x0e, end: 0x0b, return: 0x0f, returnCall: 0x12, returnCallIndirect: 0x13 };
 const VAL = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c };
 
 function uleb(out, v) {
@@ -216,6 +217,9 @@ export const REGION_ENTRY_FRAGMENTS_SECTION = "region-entry-fragments";
 // the hash since 0084). The core installs the module only under the same
 // layout; a module without it is never installed.
 export const REGION_LAYOUT_SECTION = "region-layout";
+// Custom section "region-leaves": inlined callees as u32 LE start, end, FNV-1a 64 lo, hi.
+// The core adds them to the region's members, so rewriting a callee invalidates its inliners.
+export const REGION_LEAVES_SECTION = "region-leaves";
 
 // Custom section "region-heap": the RAM and L1 addresses the module's heap
 // sites hold, then its sites: u32 LE each, [ramBase, l1Base, count,
@@ -340,9 +344,75 @@ export function regionModuleEntries(module) {
   return Array.from(new Uint32Array(section.slice(0)));
 }
 
+// The core's links: { tag, handle, epoch } at slot (pc >>> 2) & (count - 1), tagged pc | 1
+// so a zeroed slot matches nothing. Valid at the current epoch with the regions' MSR and flags.
+const LINK_BYTES = 16, LINK_TAG = 0, LINK_HANDLE = 4, LINK_EPOCH = 8;
+const LINK_FIELDS = ["linksOffset", "count", "epochOffset", "msrOffset", "msrSet", "flagsOffset", "flagsClear"];
+
+function checkLinkLayout(link) {
+  for (const field of LINK_FIELDS) {
+    if (!Number.isInteger(link[field]) || link[field] < 0) throw new Error(`region: link.${field} required`);
+  }
+  if (link.count < 1 || link.count & (link.count - 1)) throw new Error("region: link.count must be a power of two");
+}
+
+// Wasm stack: [] -> [i32].
+function loadField(out, base, offset) {
+  out.push(OP.localGet, base, OP.i32Load, 0x02);
+  uleb(out, offset);
+}
+
+// Wasm stack: [pc | 1, tag] -> []. Tail-calls a valid link; returns its `if` offset for the hint.
+function followLink(out, link, linkBase, linkOffset) {
+  out.push(OP.i32Eq);
+  loadField(out, linkBase, linkOffset + LINK_EPOCH);
+  loadField(out, 0, link.epochOffset);
+  out.push(OP.i32Eq, OP.i32And);
+  loadField(out, 0, link.msrOffset);
+  out.push(OP.i32Const); sleb(out, link.msrSet);
+  out.push(OP.i32And, OP.i32Const); sleb(out, link.msrSet);
+  out.push(OP.i32Eq, OP.i32And);
+  loadField(out, 0, link.flagsOffset);
+  out.push(OP.i32Const); sleb(out, link.flagsClear);
+  out.push(OP.i32And, OP.i32Eqz, OP.i32And);
+  const ifAt = out.length;
+  out.push(OP.if, 0x40, OP.localGet, 0);
+  loadField(out, linkBase, linkOffset + LINK_HANDLE);
+  out.push(OP.returnCallIndirect, TYPE_STATE, 0x00, OP.end);
+  return ifAt;
+}
+
+// One stub per target, so that each indirect call has a single target to predict.
+function linkStubBody(link, targetPc, exitStub) {
+  const slot = link.linksOffset + LINK_BYTES * ((targetPc >>> 2) & (link.count - 1));
+  const out = [0x00, OP.i32Const];
+  sleb(out, targetPc | 1);
+  loadField(out, 0, slot + LINK_TAG);
+  const ifAt = followLink(out, link, 0, slot);
+  out.push(OP.localGet, 0, OP.returnCall); uleb(out, exitStub);
+  out.push(OP.end);
+  return { body: out, ifAt };
+}
+
+// For targets known only at run time (bctr, bctrl, unmatched blr), own entries included.
+// Local 1 holds the pc, local 2 the link's address minus linksOffset.
+function linkDispatchBody(link, pcOffset, exitStub) {
+  const out = [0x01, 0x02, VAL.i32];
+  loadField(out, 0, pcOffset);
+  out.push(OP.localTee, 1, OP.i32Const, 0x02, OP.i32ShrU, OP.i32Const); sleb(out, link.count - 1);
+  out.push(OP.i32And, OP.i32Const, 0x04, OP.i32Shl, OP.localGet, 0, OP.i32Add, OP.localSet, 2);
+  out.push(OP.localGet, 1, OP.i32Const, 0x01, OP.i32Or);
+  loadField(out, 2, link.linksOffset + LINK_TAG);
+  const ifAt = followLink(out, link, 2, link.linksOffset);
+  out.push(OP.localGet, 0, OP.returnCall); uleb(out, exitStub);
+  out.push(OP.end);
+  return { body: out, ifAt };
+}
+
 //   chain       the exit stub chains to the next region (env.region_chain,
 //               env.table): only for a core that exports them (patch 0102)
-export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memoryMinPages = 1, sharedMemory = true, heapBases = null, names = true, chain = false, fragmentEntries = false }) {
+//   link        the core's link layout (coreLinkLayout), tried before the exit stub
+export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memoryMinPages = 1, sharedMemory = true, heapBases = null, names = true, chain = false, fragmentEntries = false, link = null }) {
   if (!Array.isArray(fragments) || !fragments.length) throw new Error("region: no fragments");
   if (!Number.isInteger(pcOffset) || pcOffset < 0) throw new Error("region: pcOffset required");
   if (!Number.isInteger(memoryPages) || memoryPages < 1) throw new Error("region: memoryPages (the core's maximum) required");
@@ -358,7 +428,16 @@ export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memo
   // exported dispatcher, the internal one (`dispatch` relocs), the exit stub,
   // then the fragments.
   const CHAIN = helperNames.length, DISPATCHER = CHAIN + (chain ? 1 : 0), INNER = DISPATCHER + 1, STUB = INNER + 1, FIRST = STUB + 1;
-  const LOCAL_FUNCTIONS = 3 + fragments.length;
+  // Link stubs go after the fragments so that fragment indices do not depend on them.
+  if (link && !chain) throw new Error("region: links need the chaining exit stub");
+  if (link) checkLinkLayout(link);
+  const LINK_DISPATCH = FIRST + fragments.length, FIRST_LINK = LINK_DISPATCH + 1;
+  const linkTargets = new Map(); // target pc -> function index
+  const outside = (pc) => {
+    if (!link) return STUB;
+    if (!linkTargets.has(pc >>> 0)) linkTargets.set(pc >>> 0, FIRST_LINK + linkTargets.size);
+    return linkTargets.get(pc >>> 0);
+  };
 
   // Entries -> fragment function index.
   const entryOwner = new Map();
@@ -386,6 +465,7 @@ export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memo
     const offsets = new Set();
     for (const r of f.relocs ?? []) {
       if (r.kind === "hint") continue; // branch hints patch nothing (metadata.code.branch_hint below)
+      if (r.kind === "leaf" || r.kind === "leafHash") continue; // listed in "region-leaves" below
       if (!Number.isInteger(r.offset) || r.offset < 1 || r.offset + 5 > code.length) throw new Error(`region: reloc outside the code at ${r.offset}`);
       // A site is a padded zero after the instruction it patches: call for a
       // helper, return_call for a jump or a dispatch. Sites never overlap.
@@ -406,21 +486,26 @@ export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memo
       }
       if (TEMPLATE.some((b, i) => code[r.offset + i] !== b)) throw new Error(`region: reloc at ${r.offset} is not a padded zero`);
       const opcode = code[r.offset - 1];
-      if (((r.kind === "import" || r.kind === "call") && opcode !== OP.call) || ((r.kind === "jump" || r.kind === "dispatch") && opcode !== OP.returnCall)) {
+      const called = r.kind === "import" || r.kind === "call" || r.kind === "callDispatch";
+      if ((called && opcode !== OP.call) || ((r.kind === "jump" || r.kind === "dispatch") && opcode !== OP.returnCall)) {
         throw new Error(`region: ${r.kind} reloc at ${r.offset} after opcode 0x${opcode.toString(16)}`);
       }
       let index;
       if (r.kind === "import") index = helperIndex.get(r.name);
-      else if (r.kind === "jump") index = entryOwner.get(r.targetPc >>> 0) ?? STUB;
-      else if (r.kind === "dispatch") index = INNER;
+      else if (r.kind === "jump") index = entryOwner.get(r.targetPc >>> 0) ?? outside(r.targetPc);
+      else if (r.kind === "dispatch" || r.kind === "callDispatch") index = link ? LINK_DISPATCH : INNER;
       // 0142: a guest call as a wasm call, to the fragment holding the
-      // callee here, else the exit stub (which chains on to its region).
-      else if (r.kind === "call") index = entryOwner.get(r.targetPc >>> 0) ?? STUB;
+      // callee here, else leaves the module.
+      else if (r.kind === "call") index = entryOwner.get(r.targetPc >>> 0) ?? outside(r.targetPc);
       else throw new Error(`region: unknown reloc kind ${r.kind}`);
       code.set(paddedUleb(index), r.offset);
     }
     return code;
   });
+  const linkBodies = link
+    ? [linkDispatchBody(link, pcOffset, STUB), ...[...linkTargets.keys()].map((pc) => linkStubBody(link, pc, STUB))]
+    : [];
+  const LOCAL_FUNCTIONS = 3 + fragments.length + linkBodies.length;
 
   const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
@@ -495,6 +580,7 @@ export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memo
   uleb(code, stub.length); append(stub);
   const bodyAt = [];
   for (const b of bodies) { uleb(code, b.length); bodyAt.push(code.length); append(b); }
+  for (const { body } of linkBodies) { uleb(code, body.length); append(body); }
   // Custom section "metadata.code.branch_hint" (wasm branch hinting, before
   // the code section): per fragment, the `if` opcodes the core marked and
   // whether their true arm is likely (a fast path) or not (a halt, the
@@ -531,6 +617,7 @@ export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memo
   const hinted = fragments.map((f, i) => [FIRST + i, (f.relocs ?? []).filter((r) => r.kind === "hint")
     .filter((r) => onIf(f, r) || (hintsDropped++, false))
     .sort((a, b) => a.offset - b.offset)]).map(([fn, hs]) => [fn, once(hs)]).filter(([, hs]) => hs.length);
+  linkBodies.forEach(({ ifAt }, i) => hinted.push([LINK_DISPATCH + i, [{ offset: ifAt, likely: true }]]));
   if (hinted.length) {
     const hints = [];
     name(hints, "metadata.code.branch_hint");
@@ -573,6 +660,23 @@ export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memo
     for (const w of words) tag.push(w & 0xff, (w >>> 8) & 0xff, (w >>> 16) & 0xff, (w >>> 24) & 0xff);
     section(out, 0, tag);
   }
+  // Each "leaf" reloc is followed by its "leafHash".
+  const leaves = new Map();
+  for (const f of fragments) {
+    const relocs = f.relocs ?? [];
+    relocs.forEach((r, i) => {
+      if (r.kind !== "leaf") return;
+      const hash = relocs[i + 1];
+      if (hash?.kind !== "leafHash") throw new Error(`region: leaf at ${r.start} without its hash`);
+      leaves.set(r.start >>> 0, [r.start >>> 0, r.end >>> 0, hash.lo >>> 0, hash.hi >>> 0]);
+    });
+  }
+  if (leaves.size) {
+    const tag = [];
+    name(tag, REGION_LEAVES_SECTION);
+    for (const w of [...leaves.values()].flat()) tag.push(w & 0xff, (w >>> 8) & 0xff, (w >>> 16) & 0xff, (w >>> 24) & 0xff);
+    section(out, 0, tag);
+  }
   const layouts = new Set(fragments.map((f) => (f.layout ?? 0) >>> 0));
   if (layouts.size !== 1) throw new Error("region: fragments translated for different layouts");
   const [layout] = layouts;
@@ -594,7 +698,8 @@ export function assembleRegion(fragments, { helpers, pcOffset, memoryPages, memo
     const hex = (pc) => (pc >>> 0).toString(16).padStart(8, "0");
     const rid = `r${hex(sortedEntries[0][0])}`;
     const fnNames = [[DISPATCHER, `${rid}_dispatch`], [INNER, `${rid}_inner`], [STUB, `${rid}_exit`],
-      ...fragments.map((f, i) => [FIRST + i, `${rid}_f${hex(f.entry)}`])];
+      ...fragments.map((f, i) => [FIRST + i, `${rid}_f${hex(f.entry)}`]),
+      ...(link ? [[LINK_DISPATCH, `${rid}_link`], ...[...linkTargets].map(([pc, index]) => [index, `${rid}_to${hex(pc)}`])] : [])];
     const sub = (id, body) => { const o = [id]; uleb(o, body.length); for (const b of body) o.push(b); return o; };
     const modName = []; name(modName, rid);
     const fnMap = []; uleb(fnMap, fnNames.length);
@@ -714,17 +819,20 @@ export function groupRegions(module, order, { maxFunctions = 100 } = {}) {
 // hashed br_table, DISPATCH_HASH_MULS), so a module cached with the binary
 // search is assembled again.
 export const REGION_DISPATCH = 2;
+// Version of the link stubs, part of the cache key of modules that have them.
+export const REGION_LINK = 1;
 export const REGION_FORMATION = 7; // 3: frontier by nearest held entry, module budget by water-filling; 4: a continuation stops at blocks already held; 5: the plan's extra entries seed the frontier; 6: continuations when the frontier is not empty, the first fragment uncapped; 7: that only when the code it leads to loops
 // functionCap: the wasm function body cap the fragments were formed under
 // (JSC, REGION_JSC_FUNCTION_CAP); in the key only when there is one, so the
 // keys without it (V8, SpiderMonkey) are those of before.
-export async function regionModuleKey(functions, { compilerVersion, codegenMask, chain = false, formation = REGION_FORMATION, functionCap = 0, dispatch = REGION_DISPATCH }) {
+export async function regionModuleKey(functions, { compilerVersion, codegenMask, chain = false, formation = REGION_FORMATION, functionCap = 0, dispatch = REGION_DISPATCH, link = null }) {
   for (const [what, v] of [["compilerVersion", compilerVersion], ["codegenMask", codegenMask]]) {
     if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) throw new Error(`region: ${what} must be a u32`);
   }
   const hex8 = (v) => (v >>> 0).toString(16).padStart(8, "0");
   if (!Number.isInteger(functionCap) || functionCap < 0) throw new Error("region: functionCap must be a non-negative integer");
-  const text = (dispatch > 1 ? `dispatch:${dispatch};` : "") + (formation > 1 ? `formation:${formation};` : "") + (functionCap > 0 ? `cap:${functionCap};` : "") + functions.map((f) => {
+  const linkText = link ? `link:${REGION_LINK}:${LINK_FIELDS.map((field) => link[field]).join(",")};` : "";
+  const text = (dispatch > 1 ? `dispatch:${dispatch};` : "") + (formation > 1 ? `formation:${formation};` : "") + (functionCap > 0 ? `cap:${functionCap};` : "") + linkText + functions.map((f) => {
     if (!/^[0-9a-f]{64}$/.test(f.sha256 ?? "")) throw new Error(`region: function ${f.entry?.toString(16)} has no sha256`);
     const extra = [...(f.extraEntries ?? [])].map((pc) => (pc >>> 0)).sort((a, b) => a - b).map((pc) => pc.toString(16)).join(",");
     return `${(f.entry >>> 0).toString(16)}:${f.sha256}:${extra};`;

@@ -44,6 +44,8 @@
 #include "Core/BootManager.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Config/SYSCONFSettings.h"
+#include "Core/Config/WiimoteSettings.h"
 #include "Core/ConfigLoaders/BaseConfigLoader.h"
 #include "Core/ConfigLoaders/GameConfigLoader.h"
 #include "Core/ConfigManager.h"
@@ -57,6 +59,9 @@
 #include "Core/HW/EXI/EXI_DeviceMemoryCard.h"
 #include "Core/HW/GCKeyboard.h"
 #include "Core/HW/GCPad.h"
+#include "Core/HW/Wiimote.h"
+#include "Core/HW/WiimoteEmu/ExtensionPort.h"
+#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
 #include "Core/HW/SystemTimers.h"
 #include "Core/Host.h"
 #include "Core/PowerPC/PowerPC.h"
@@ -64,6 +69,9 @@
 #include "Core/System.h"
 
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
+#include "InputCommon/ControllerInterface/CoreDevice.h"
+#include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
+#include "InputCommon/InputConfig.h"
 
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/Statistics.h"
@@ -708,6 +716,181 @@ static int ApplyWidescreen(int on)
   return wide ? 1 : 0;
 }
 
+// Keep the same order as WII_INPUTS in src/wii-input.js: SetWiiInput() uses the index.
+constexpr std::array<const char*, 56> WII_INPUT_NAMES = {
+    "A", "B", "One", "Two", "Plus", "Minus", "Home",
+    "Up", "Down", "Left", "Right",
+    "Pointer Up", "Pointer Down", "Pointer Left", "Pointer Right",
+    "Shake",
+    "Swing Up", "Swing Down", "Swing Left", "Swing Right",
+    "Tilt Forward", "Tilt Backward", "Tilt Left", "Tilt Right",
+    "C", "Z",
+    "Stick Up", "Stick Down", "Stick Left", "Stick Right",
+    "Nunchuk Shake",
+    "Real Remote",
+    "Accel Up", "Accel Down", "Accel Left", "Accel Right", "Accel Forward", "Accel Backward",
+    "Nunchuk Accel Up", "Nunchuk Accel Down", "Nunchuk Accel Left", "Nunchuk Accel Right",
+    "Nunchuk Accel Forward", "Nunchuk Accel Backward",
+    "IR Object 1 X", "IR Object 1 Y", "IR Object 1 Size",
+    "IR Object 2 X", "IR Object 2 Y", "IR Object 2 Size",
+    "IR Object 3 X", "IR Object 3 Y", "IR Object 3 Size",
+    "IR Object 4 X", "IR Object 4 Y", "IR Object 4 Size"};
+
+constexpr int WII_REMOTES = DolphinWeb::DirectPad::DIRECT_PAD_PORTS;
+
+// Written by the worker thread, read by the CPU thread.
+std::array<std::array<std::atomic<float>, WII_INPUT_NAMES.size()>, WII_REMOTES>
+    s_wii_input_levels{};
+
+// The page reads it from the direct pad block, next to the GameCube motors.
+std::atomic<std::uint32_t>& WiiRemoteMotor(int remote)
+{
+  return s_direct_pad.slots[remote][DolphinWeb::DirectPad::WII_RUMBLE];
+}
+
+// Dolphin only updates a motor on a game report, so a reset would leave it running.
+void StopWiiRemoteMotors()
+{
+  for (int remote = 0; remote < WII_REMOTES; ++remote)
+    WiiRemoteMotor(remote).store(0, std::memory_order_relaxed);
+}
+
+class BrowserDevice final : public ciface::Core::Device
+{
+public:
+  // Devices with the same name are numbered in the order they are added.
+  explicit BrowserDevice(int remote)
+  {
+    for (std::size_t i = 0; i < WII_INPUT_NAMES.size(); ++i)
+      AddInput(new Level(WII_INPUT_NAMES[i], s_wii_input_levels[remote][i]));
+    AddOutput(new Motor(WiiRemoteMotor(remote)));
+  }
+
+  std::string GetName() const override { return "Browser"; }
+  std::string GetSource() const override { return "Web"; }
+
+private:
+  class Level final : public Input
+  {
+  public:
+    Level(const char* name, const std::atomic<float>& level) : m_name(name), m_level(level) {}
+
+    std::string GetName() const override { return m_name; }
+    ControlState GetState() const override { return m_level.load(std::memory_order_relaxed); }
+
+  private:
+    const char* const m_name;
+    const std::atomic<float>& m_level;
+  };
+
+  class Motor final : public Output
+  {
+  public:
+    explicit Motor(std::atomic<std::uint32_t>& motor) : m_motor(motor) {}
+
+    std::string GetName() const override { return "Motor"; }
+    void SetState(ControlState state) override
+    {
+      m_motor.store(state > 0 ? 1 : 0, std::memory_order_relaxed);
+    }
+
+  private:
+    std::atomic<std::uint32_t>& m_motor;
+  };
+};
+
+// Written to WiimoteNew.ini because Dolphin rereads it on every title change.
+// 49.03325 m/s^2 is 5 g, a level of 1 in src/wii-input.js; 9.80665 is gravity at rest.
+constexpr std::string_view WIIMOTE_MAPPING = R"(Buttons/A = A
+Buttons/B = B
+Buttons/1 = One
+Buttons/2 = Two
+Buttons/- = Minus
+Buttons/+ = Plus
+Buttons/Home = Home
+D-Pad/Up = Up
+D-Pad/Down = Down
+D-Pad/Left = Left
+D-Pad/Right = Right
+IR/Up = `Pointer Up`
+IR/Down = `Pointer Down`
+IR/Left = `Pointer Left`
+IR/Right = `Pointer Right`
+Shake/X = Shake
+Shake/Y = Shake
+Shake/Z = Shake
+Swing/Up = `Swing Up`
+Swing/Down = `Swing Down`
+Swing/Left = `Swing Left`
+Swing/Right = `Swing Right`
+Tilt/Forward = `Tilt Forward`
+Tilt/Backward = `Tilt Backward`
+Tilt/Left = `Tilt Left`
+Tilt/Right = `Tilt Right`
+Rumble/Motor = Motor
+IMUAccelerometer/Up = if(`Real Remote`, `Accel Up` * 49.03325, 9.80665)
+IMUAccelerometer/Down = `Accel Down` * 49.03325
+IMUAccelerometer/Left = `Accel Left` * 49.03325
+IMUAccelerometer/Right = `Accel Right` * 49.03325
+IMUAccelerometer/Forward = `Accel Forward` * 49.03325
+IMUAccelerometer/Backward = `Accel Backward` * 49.03325
+IRPassthrough/Enabled = `Real Remote`
+IRPassthrough/Object 1 X = `IR Object 1 X`
+IRPassthrough/Object 1 Y = `IR Object 1 Y`
+IRPassthrough/Object 1 Size = `IR Object 1 Size`
+IRPassthrough/Object 2 X = `IR Object 2 X`
+IRPassthrough/Object 2 Y = `IR Object 2 Y`
+IRPassthrough/Object 2 Size = `IR Object 2 Size`
+IRPassthrough/Object 3 X = `IR Object 3 X`
+IRPassthrough/Object 3 Y = `IR Object 3 Y`
+IRPassthrough/Object 3 Size = `IR Object 3 Size`
+IRPassthrough/Object 4 X = `IR Object 4 X`
+IRPassthrough/Object 4 Y = `IR Object 4 Y`
+IRPassthrough/Object 4 Size = `IR Object 4 Size`
+Nunchuk/Buttons/C = C
+Nunchuk/Buttons/Z = Z
+Nunchuk/Stick/Up = `Stick Up`
+Nunchuk/Stick/Down = `Stick Down`
+Nunchuk/Stick/Left = `Stick Left`
+Nunchuk/Stick/Right = `Stick Right`
+Nunchuk/Shake/X = `Nunchuk Shake`
+Nunchuk/Shake/Y = `Nunchuk Shake`
+Nunchuk/Shake/Z = `Nunchuk Shake`
+Nunchuk/IMUAccelerometer/Up = if(`Real Remote`, `Nunchuk Accel Up` * 49.03325, 9.80665)
+Nunchuk/IMUAccelerometer/Down = `Nunchuk Accel Down` * 49.03325
+Nunchuk/IMUAccelerometer/Left = `Nunchuk Accel Left` * 49.03325
+Nunchuk/IMUAccelerometer/Right = `Nunchuk Accel Right` * 49.03325
+Nunchuk/IMUAccelerometer/Forward = `Nunchuk Accel Forward` * 49.03325
+Nunchuk/IMUAccelerometer/Backward = `Nunchuk Accel Backward` * 49.03325
+)";
+
+// Without Source in the file, a config reload during the game turns the remotes off.
+void WriteWiimoteConfig(bool nunchuk_attached)
+{
+  std::string config;
+  for (int remote = 0; remote < WII_REMOTES; ++remote)
+  {
+    config += fmt::format("[Wiimote{}]\nSource = {}\nDevice = Web/{}/Browser\n", remote + 1,
+                          static_cast<int>(WiimoteSource::Emulated), remote);
+    config += WIIMOTE_MAPPING;
+    config += nunchuk_attached ? "Extension = Nunchuk\n" : "Extension = None\n";
+  }
+  if (!File::WriteStringToFile(File::GetUserPath(D_CONFIG_IDX) + "WiimoteNew.ini", config))
+    ERROR_LOG_FMT(WIIMOTE, "Could not write WiimoteNew.ini; the Wii Remotes have no mapping");
+}
+
+void InitializeWiimotes()
+{
+  WriteWiimoteConfig(true);
+  for (int remote = 0; remote < WII_REMOTES; ++remote)
+  {
+    g_controller_interface.AddDevice(std::make_shared<BrowserDevice>(remote));
+    // Has to be set before the CPU runs; later it would pause the CPU from this thread.
+    Config::SetBase(Config::GetInfoForWiimoteSource(remote), WiimoteSource::Emulated);
+  }
+  Wiimote::Initialize(Wiimote::InitializeMode::DO_NOT_WAIT_FOR_WIIMOTES);
+}
+
 void EnsureRuntime()
 {
   if (s_runtime_initialized)
@@ -907,6 +1090,10 @@ void EnsureRuntime()
   const bool efb_no_defer = EM_ASM_INT({ return (typeof Module !== 'undefined' &&
                                                  Module['dolphinEfbNoDefer']) ? 1 : 0; }) != 0;
   Config::SetBase(Config::GFX_HACK_DEFER_EFB_COPIES, !efb_no_defer);
+  // ?vertexloader=1 uses Dolphin's generic loader; 2 runs both and alerts on a mismatch.
+  const int vertex_loader = EM_ASM_INT({ return (typeof Module !== 'undefined') ?
+                                                    (Module['dolphinVertexLoader'] | 0) : 0; });
+  Config::SetBase(Config::GFX_VERTEX_LOADER_TYPE, static_cast<VertexLoaderType>(vertex_loader));
   // Fill the canvas with the XFB, as the software presenter does. Dolphin's
   // default analog aspect pillarboxes a 640-wide XFB to ~583 pixels, so the
   // hardware path showed every game narrower than the software one.
@@ -937,6 +1124,7 @@ void EnsureRuntime()
   Pad::Initialize();
   Pad::InitializeGBA();
   Keyboard::Initialize();
+  InitializeWiimotes();
 
   // §27 savestate-load backend resync. Probe evidence: after
   // State::Load the WebGPU command-ring producer (the dual-core GPU
@@ -1123,6 +1311,53 @@ int CoreInit()
   return 1;
 }
 
+// `language` is an SCGetLanguage number (1 English ... 6 Dutch).
+void SetWiiSystemSettings(int widescreen, int language)
+{
+  Config::SetBase(Config::SYSCONF_WIDESCREEN, widescreen != 0);
+  Config::SetBase(Config::SYSCONF_LANGUAGE, static_cast<u32>(language));
+}
+
+// Runs on the CPU thread, whose messages reach the disc I/O worker.
+void DolphinWeb_RequestReturnToMenu()
+{
+  EM_ASM({ self.postMessage({type : "dolphin-return-to-menu"}); });
+}
+
+// Called by STM on a hot reset (OSRestart).
+void DolphinWeb_RequestReset()
+{
+  EM_ASM({ self.postMessage({type : "dolphin-reset"}); });
+}
+
+// `input` counts the inputs of all remotes in a row, WII_INPUT_NAMES.size() per remote.
+void SetWiiInput(int input, float level)
+{
+  constexpr int inputs = static_cast<int>(WII_INPUT_NAMES.size());
+  if (input < 0 || input >= WII_REMOTES * inputs)
+    return;
+  s_wii_input_levels[input / inputs][input % inputs].store(std::clamp(level, 0.0f, 1.0f),
+                                                           std::memory_order_relaxed);
+}
+
+// Safe during a game: the remote switches extension on its next update.
+void SetWiiNunchukAttached(int attached)
+{
+  WriteWiimoteConfig(attached != 0);
+  if (Wiimote::GetConfig()->ControllersNeedToBeCreated())
+    return;
+
+  const auto extension =
+      attached != 0 ? WiimoteEmu::ExtensionNumber::NUNCHUK : WiimoteEmu::ExtensionNumber::NONE;
+  const auto lock = ControllerEmu::EmulatedController::GetStateLock();
+  for (int remote = 0; remote < WII_REMOTES; ++remote)
+  {
+    static_cast<ControllerEmu::Attachments*>(
+        Wiimote::GetWiimoteGroup(remote, WiimoteEmu::WiimoteGroup::Attachments))
+        ->SetSelectedAttachment(extension);
+  }
+}
+
 int SetVideoBackend(const char* backend)
 {
   if (!backend || s_runtime_initialized)
@@ -1303,21 +1538,27 @@ int SetCpuCore(const char* core)
   return 0;
 }
 
+// Works during a game: CoreTiming rereads both values on the CPU thread.
 int SetCpuOverclock(float factor)
 {
-  if (s_runtime_initialized || factor < 0.01f || factor > 5.0f)
+  if (factor < 0.01f || factor > 5.0f)
     return 0;
 
   s_cpu_overclock = factor;
+  if (s_runtime_initialized)
+    Config::SetBase(Config::MAIN_OVERCLOCK, factor);
   return 1;
 }
 
+// 0 removes the limit.
 int SetEmulationSpeed(float factor)
 {
-  if (s_runtime_initialized || factor < 0.0f || factor > 5.0f)
+  if (factor < 0.0f || factor > 5.0f)
     return 0;
 
   s_emulation_speed = factor;
+  if (s_runtime_initialized)
+    Config::SetBase(Config::MAIN_EMULATION_SPEED, factor);
   return 1;
 }
 
@@ -1453,6 +1694,7 @@ int BootDisc(const char* path)
   wsi.type = WindowSystemType::Headless;
   VideoBackendBase::ActivateBackend(s_video_backend);
 
+  StopWiiRemoteMotors();
   const bool booted = BootManager::BootCore(Core::System::GetInstance(), std::move(boot), wsi);
   SetCoreStatus(booted ? "Boot submitted to Dolphin core" : "BootManager::BootCore failed");
   return booted ? 1 : 0;
@@ -1578,6 +1820,7 @@ int ResetCore()
   if (!s_runtime_initialized || !Core::IsRunning(Core::System::GetInstance()))
     return 0;
 
+  StopWiiRemoteMotors();
   Core::QueueHostJob(
       [](Core::System& system) { system.GetProcessorInterface().ResetButton_Tap(); });
   DispatchHostJobs();

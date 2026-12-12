@@ -1,0 +1,155 @@
+diff --git a/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp b/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp
+--- a/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp
++++ b/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp
+@@ -4,6 +4,7 @@
+ #include "VideoBackends/WebGPU/WebGPUTexture.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <cstring>
+ 
+ #include "Common/Logging/Log.h"
+@@ -232,7 +233,7 @@ WebGPUStagingTexture::~WebGPUStagingTexture()
+   // A copy still in flight would write into freed memory: wait for it, and
+   // if it never lands (device lost mid-copy), leak the block rather than
+   // free it under the worker.
+-  if (!WaitForCopies(1000))
++  if (!WaitForCopies(m_issued, 1000))
+     OrphanBlock(false);
+ }
+ 
+@@ -261,6 +262,18 @@ bool WebGPUStagingTexture::OrphanBlock(bool keep_texels)
+   return true;
+ }
+ 
++static constexpr double STALE_READ_MS = 100.0;
++static constexpr double RECOPY_INTERVAL_MS = 16.0;
++
++WebGPUStagingTexture::RecentCopy*
++WebGPUStagingTexture::FindRecentCopy(const MathUtil::Rectangle<int>& rect, double now)
++{
++  std::erase_if(m_recent_copies,
++                [now](const RecentCopy& copy) { return now - copy.issued_ms > STALE_READ_MS; });
++  const auto known = std::ranges::find(m_recent_copies, rect, &RecentCopy::rect);
++  return known == m_recent_copies.end() ? nullptr : &*known;
++}
++
+ void WebGPUStagingTexture::CopyFromTexture(const AbstractTexture* src,
+                                            const MathUtil::Rectangle<int>& src_rect,
+                                            u32 src_layer, u32 src_level,
+@@ -278,6 +291,12 @@ void WebGPUStagingTexture::CopyFromTexture(const AbstractTexture* src,
+   // No consumer to run it (device lost, replay failed): the texels stay.
+   if (GetCommandStream().ReadbackConsumerFailed())
+     return;
++  const double now = std::chrono::duration<double, std::milli>(
++                         std::chrono::steady_clock::now().time_since_epoch())
++                         .count();
++  RecentCopy* const recent = m_stale_reads_allowed ? FindRecentCopy(dst_rect, now) : nullptr;
++  if (recent && now - recent->issued_ms < RECOPY_INTERVAL_MS)
++    return;
+   // The copy runs after everything recorded so far, the pass that drew the
+   // source included.
+   static_cast<WebGPUGfx*>(g_gfx.get())->EndPassForImmediateOp();
+@@ -295,18 +314,27 @@ void WebGPUStagingTexture::CopyFromTexture(const AbstractTexture* src,
+   }
+   m_issued = seq;
+   m_needs_flush = true;
++  if (recent)
++  {
++    recent->issued_ms = now;
++    return;
++  }
++  // First copy in a while, so there are no recent texels to read: wait for this one.
++  m_awaited = seq;
++  if (m_stale_reads_allowed)
++    m_recent_copies.push_back({dst_rect, now});
+ }
+ 
+-bool WebGPUStagingTexture::WaitForCopies(u32 timeout_ms)
++bool WebGPUStagingTexture::WaitForCopies(u32 seq, u32 timeout_ms)
+ {
+-  if (static_cast<u32>(m_block->words[0].load(std::memory_order_acquire)) >= m_issued)
++  if (static_cast<u32>(m_block->words[0].load(std::memory_order_acquire)) >= seq)
+     return true;
+ #ifdef __EMSCRIPTEN__
+   const double deadline = emscripten_get_now() + timeout_ms;
+   for (;;)
+   {
+     const s32 done = m_block->words[0].load(std::memory_order_acquire);
+-    if (static_cast<u32>(done) >= m_issued)
++    if (static_cast<u32>(done) >= seq)
+       return true;
+     // A failed consumer released what it had (src/wgpu-readback.js reset,
+     // before it marked itself failed) and never runs the rest of the ring:
+@@ -347,8 +375,9 @@ void WebGPUStagingTexture::Unmap()
+ void WebGPUStagingTexture::Flush()
+ {
+   // Waits only for what is not back yet: a copy issued ahead (the EFB peek
+-  // cache's RefreshPeekCache) has usually landed by the time it is read.
+-  if (!WaitForCopies(500))
++  // cache's RefreshPeekCache) has usually landed by the time it is read. With
++  // stale reads, repeated copies of a rectangle are not awaited.
++  if (!WaitForCopies(m_stale_reads_allowed ? m_awaited : m_issued, 500))
+   {
+     static bool s_logged = false;
+     if (!s_logged)
+diff --git a/Source/Core/VideoBackends/WebGPU/WebGPUTexture.h b/Source/Core/VideoBackends/WebGPU/WebGPUTexture.h
+--- a/Source/Core/VideoBackends/WebGPU/WebGPUTexture.h
++++ b/Source/Core/VideoBackends/WebGPU/WebGPUTexture.h
+@@ -82,16 +82,28 @@ public:
+   bool Map() override;
+   void Unmap() override;
+   void Flush() override;
++  void SetStaleReadsAllowed(bool allowed) override { m_stale_reads_allowed = allowed; }
+ 
+ private:
+   // Readback (docs/wgpu-efb-readback-design.md): copies issued to the
+   // worker, which writes their texels and completes them in the block's
+   // words while they are in flight. A copy that does not come back in time
+   // may still land, so the block is then orphaned, never freed (OrphanBlock).
+-  bool WaitForCopies(u32 timeout_ms);
++  bool WaitForCopies(u32 seq, u32 timeout_ms);
+   bool OrphanBlock(bool keep_texels);
+   std::unique_ptr<StagingReadbackBlock> m_block;
+   u32 m_issued = 0;
++
++  // With stale reads only the first copy of a rectangle is awaited; later ones refresh it.
++  struct RecentCopy
++  {
++    MathUtil::Rectangle<int> rect;
++    double issued_ms;
++  };
++  RecentCopy* FindRecentCopy(const MathUtil::Rectangle<int>& rect, double now);
++  bool m_stale_reads_allowed = false;
++  u32 m_awaited = 0;
++  std::vector<RecentCopy> m_recent_copies;
+ };
+ 
+ class WebGPUFramebuffer final : public AbstractFramebuffer
+diff --git a/Source/Core/VideoCommon/AbstractStagingTexture.h b/Source/Core/VideoCommon/AbstractStagingTexture.h
+--- a/Source/Core/VideoCommon/AbstractStagingTexture.h
++++ b/Source/Core/VideoCommon/AbstractStagingTexture.h
+@@ -62,6 +62,9 @@ public:
+   // support persistent-mapped buffers.
+   virtual void Unmap() = 0;
+ 
++  // Lets a repeated copy of a rectangle return its previous texels instead of waiting.
++  virtual void SetStaleReadsAllowed(bool /* allowed */) {}
++
+   // Flushes pending writes from the CPU to the GPU, and reads from the GPU to the CPU.
+   // This may cause a command buffer flush depending on if one has occurred between the last
+   // call to CopyFromTexture()/CopyToTexture() and the Flush() call.
+diff --git a/Source/Core/VideoCommon/FramebufferManager.cpp b/Source/Core/VideoCommon/FramebufferManager.cpp
+--- a/Source/Core/VideoCommon/FramebufferManager.cpp
++++ b/Source/Core/VideoCommon/FramebufferManager.cpp
+@@ -749,6 +749,10 @@ bool FramebufferManager::CreateReadbackFramebuffer()
+                     AbstractTextureType::Texture_2DArray));
+   if (!m_efb_color_cache.readback_texture || !m_efb_depth_cache.readback_texture)
+     return false;
++  // With deferred invalidation the game already accepts texels one sync command old.
++  const bool stale_reads = g_ActiveConfig.bEFBAccessDeferInvalidation;
++  m_efb_color_cache.readback_texture->SetStaleReadsAllowed(stale_reads);
++  m_efb_depth_cache.readback_texture->SetStaleReadsAllowed(stale_reads);
+ 
+   u32 total_tiles = 1;
+   if (IsUsingTiledEFBCache())

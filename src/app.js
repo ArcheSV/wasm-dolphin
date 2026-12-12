@@ -1,4 +1,5 @@
 import { AudioController } from "./audio.js";
+import { wireWiiRemote } from "./wii-remote-input.js";
 import { EmulatorHost } from "./core-host.js";
 import { startMainThreadProfiler } from "./main-profiler.js";
 import { createCausalTelemetry, deepMerge } from "./causal-telemetry.js";
@@ -259,6 +260,7 @@ wireScreenFit();
 wireFileMounting();
 wireTransport();
 wireKeyboard();
+wireWiiRemoteTest();
 wireTouchControls();
 wireGamepadPolling();
 // Match the core's ports to this page's devices before the first input.
@@ -860,7 +862,8 @@ function updateScreenHud(info) {
 
 async function mountFile(file) {
   try {
-    const game = await host.mountFile(file);
+    host.wiiRemoteSideways = new URLSearchParams(window.location.search).get("remote") === "sideways";
+    const game = await host.mountFile(file, { sidewaysRemote: host.wiiRemoteSideways });
     // sound turned on before this disc fell back to legacy (no core yet)
     await audio.retryWorkletTransport();
     // Auto-unmute on disc boot. AudioController defaults to muted because
@@ -936,6 +939,14 @@ function renderRootEntries(entries) {
     row.append(name, size);
     elements.rootEntryList.append(row);
   }
+}
+
+function wireWiiRemoteTest() {
+  wireWiiRemote({
+    host,
+    screen: document.querySelector("#screen"),
+    isActive: () => host.game?.platform?.startsWith("Wii") ?? false
+  });
 }
 
 function wireKeyboard() {

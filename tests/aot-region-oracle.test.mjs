@@ -153,12 +153,18 @@ test("the br_table head, direct forward edges and the wide-span chain run like t
       assert.equal(rotrTable, table, `${what}: br_table head ${table}`);
     }
   }
-  // The forward case's taken branch is a direct br_if to the target body:
-  // i32.const target; i32.eq; br_if (the head is a br_table, no br_if there).
+  // Without direct branches the block ends comparing the pc for a br_if; with them the arm sets it.
   const target = ORACLE_CODE + 16;
-  const fwd = Array.from(compareRegionProgram(core, forward, baseState(55)).fragment.code);
-  const direct = [0x41, ...sleb(target | 0), 0x46, 0x0d];
-  assert.ok(fwd.some((_, i) => direct.every((x, j) => fwd[i + j] === x)), "a direct br_if to the forward target");
+  const holds = (code, run) => code.some((_, i) => run.every((x, j) => code[i + j] === x));
+  const DIRECT_BRANCHES = 1 << 23, PC_LOCAL = 56;
+  const compared = [0x41, ...sleb(target | 0), 0x46, 0x0d];
+  const known = [0x41, ...sleb(target | 0), 0x21, PC_LOCAL];
+  const before = Array.from(compareRegionProgram(core, forward, baseState(55), { mask: PRODUCTION_DISABLE_MASK & ~DIRECT_BRANCHES }).fragment.code);
+  assert.ok(holds(before, compared), "a direct br_if to the forward target");
+  if (compilerVersion() >= 40) {
+    const fwd = Array.from(compareRegionProgram(core, forward, baseState(55)).fragment.code);
+    assert.ok(holds(fwd, known) && !holds(fwd, compared), "the arm sets the target's pc and compares none");
+  }
 });
 
 // 0133: the table's boundary (span = 4 × blocks: table; one word more:

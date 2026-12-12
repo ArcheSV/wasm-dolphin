@@ -134,6 +134,49 @@ test("a cached region under another layout goes to retranslation, never into the
   assert.deepEqual(asked, ["region-v1:k"], "no retranslation under the core's layout");
 });
 
+test("a cached region waits while the core holds too many region bytes, a first launch's does not", async (t) => {
+  const { worker } = await loadWorker(t);
+  const heap = new Uint8Array(48 << 20);
+  let top = 1024;
+  let held = 40 << 20;
+  const queued = [];
+  const core = {
+    HEAPU8: heap,
+    _malloc: (n) => { const p = top; top += (n + 7) & ~7; return p; },
+    _free: () => {},
+    _DolphinWeb_AotLayoutHash: () => 0x1234,
+    _DolphinWeb_AotHeldRegionBytes: () => held,
+    _DolphinWeb_AotQueueRegion: (...args) => queued.push(args)
+  };
+  const flow = { retranslate: async () => true };
+  const region = { key: "region-v1:w", bytes: Uint8Array.of(0, 97, 115, 109), entries: [0x80003100], layout: 0x1234, members: [{ ranges: [[0x80003100, 0x80003110]], hash: "0011223344556677" }] };
+
+  await worker.queueAotRegionForTest(core, { ...region, key: "region-v1:first" }, flow);
+  assert.equal(queued.length, 1, "a first launch's region is not held back");
+
+  const installing = setInterval(() => { held -= 1 << 20; }, 20);
+  t.after(() => clearInterval(installing));
+  const queuing = worker.submitAotRegionWithRoomForTest(core, region, flow);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(queued.length, 1, "held back while the core holds more than 32 MB");
+  await queuing;
+  clearInterval(installing);
+  assert.equal(queued.length, 2, "queued once the core installed enough");
+  assert.ok(held <= 32 << 20);
+
+  // The core has stopped installing.
+  held = 40 << 20;
+  const stalledAt = performance.now();
+  await worker.submitAotRegionWithRoomForTest(core, { ...region, key: "region-v1:stalled" }, flow);
+  assert.equal(queued.length, 3);
+  assert.ok(performance.now() - stalledAt >= 90, "after about 100 ms without an install");
+
+  // Larger than the limit on its own.
+  held = 0;
+  await worker.submitAotRegionWithRoomForTest(core, { ...region, key: "region-v1:big", bytes: new Uint8Array((32 << 20) + 8) }, flow);
+  assert.equal(queued.length, 4);
+});
+
 // Harness only: the ledger of what the worker handed the core, per module
 // (its entries, the outcome, when), queried by PC; nothing is kept while
 // the harness hooks are off.

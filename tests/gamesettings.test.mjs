@@ -102,7 +102,7 @@ test("the shipped allowlist: version 1, a reason per key, GameCube discs only", 
   assert.equal(shipped.version, 1);
   assert.ok(shipped.keys.length > 0);
   for (const k of shipped.keys) assert.ok(k.section && k.key && k.why.length > 20, `${k.section}.${k.key} has a reason`);
-  assert.equal(shipped.discIds, "^[GDPU]");
+  assert.equal(shipped.discIds, "^[GDPURS]");
 });
 
 test("Dolphin's own folder passes the filter and gives only allowlisted keys", (t) => {
@@ -141,7 +141,7 @@ test("the core embeds the filtered INIs, and its game config applies them in Dol
   for (const name of embedded) {
     const text = m.FS.readFile(`${dir}/${name}`, { encoding: "utf8" });
     assert.ok(text.length > 0, name);
-    assert.match(text, /^(\[Core\]\n(MMU = (True|False)\n)?(FPRF = (True|False)\n)?)?(\[Video_Settings\]\nSafeTextureCacheColorSamples = \d*\n)?(\[Video_Hacks\]\n(XFBToTextureEnable = (True|False)\n)?(EFBAccessEnable = (True|False)\n)?(EFBToTextureEnable = (True|False)\n)?(BBoxEnable = (True|False)\n)?(DeferEFBCopies = (True|False)\n)?(VertexRounding = (True|False)\n)?)?$/, name);
+    assert.match(text, /^(\[Core\]\n(MMU = (True|False)\n)?(FPRF = (True|False)\n)?)?(\[Video_Settings\]\nSafeTextureCacheColorSamples = \d*\n)?(\[Video_Hacks\]\n(XFBToTextureEnable = (True|False)\n)?(EFBAccessEnable = (True|False)\n)?(EFBAccessDeferInvalidation = (True|False)\n)?(EFBToTextureEnable = (True|False)\n)?(BBoxEnable = (True|False)\n)?(DeferEFBCopies = (True|False)\n)?(VertexRounding = (True|False)\n)?)?$/, name);
   }
   // Synthetic discs: ID3, then ID6, then ID6rN, the later file winning.
   const fixtures = {

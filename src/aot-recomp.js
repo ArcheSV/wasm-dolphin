@@ -11,9 +11,10 @@ import { encodeProfile } from "./aot-profile.js";
 import { planRel } from "./aot-rel.js";
 
 // `read(offset, length)` reads the disc image (Uint8Array or a promise of one).
-export async function planDisc(read, { profile = null, hints = null, options = {}, onProgress = () => {} } = {}) {
+// executables: readDiscExecutables output for a disc already read (Wii); `read` is then unused.
+export async function planDisc(read, { profile = null, hints = null, options = {}, onProgress = () => {}, executables = null } = {}) {
   onProgress({ step: "read" });
-  const disc = await readDiscExecutables(read);
+  const disc = executables ?? await readDiscExecutables(read);
   const dolHash = fnv1a64Hex(disc.dol);
   const sheet = hints && hintsMatch(hints, { gameId: disc.gameId, dolHash }) ? hints : null;
   onProgress({ step: "dol" });

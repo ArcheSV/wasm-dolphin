@@ -25,7 +25,7 @@
       "commit": "01e0577914a75a2569c846778c2f93aa8e6feddd"
     }
   },
-  "patchSeriesSha256": "5ff006d20b87f2ec0dfd45c69a19ce29a2871c3c91f0a9b5d65125a98a0d04a5",
+  "patchSeriesSha256": "618199515ccb34511b0b88aeac14cde8a3fbc6c55158a0f2fe72013dad00d0bb",
   "patches": [
     {
       "order": 1,
@@ -1237,6 +1237,78 @@
     },
     {
       "order": 152,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0223-wii-return-to-menu-and-input-exports.patch",
+      "size": 9427,
+      "sha256": "64cab558261036ea27d18ab7d8f9585078682b20877b4d40cfbe003974a27336"
+    },
+    {
+      "order": 153,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0224-fifo-wait-spins-before-sleeping.patch",
+      "size": 3976,
+      "sha256": "1a5d1190a2f2ee77004b443f019a04fdb37b0de46bdf8f44a166142f4818bb37"
+    },
+    {
+      "order": 154,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0225-efb-stale-reads-for-peeks.patch",
+      "size": 6945,
+      "sha256": "bccdd93b6efeacd97a77e5178754f20abcd1ee203c24cd9e5ee318cbc71d5379"
+    },
+    {
+      "order": 155,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0226-columnar-vertex-loader.patch",
+      "size": 21123,
+      "sha256": "9ac00916e5d34cbed3583c181ede191a3c9dc45533acb679af5dd38ddf185bb8"
+    },
+    {
+      "order": 156,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0227-region-translator-cpu-thread.patch",
+      "size": 102777,
+      "sha256": "a5d1defecdd9b80b9a732501a1095101265aff3a937e1dbbbe5b6fd01df516da"
+    },
+    {
+      "order": 157,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0228-fpr-cache-in-locals.patch",
+      "size": 24819,
+      "sha256": "99454bfb49969f37de08a216cd673fab3f09ff03f340a31e13e566c8e56a1e94"
+    },
+    {
+      "order": 158,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0229-wiimotes-connect-on-button.patch",
+      "size": 847,
+      "sha256": "c012e34bd2ba8ccc3d53dfdb1e2b235cbeaf98a8c621a4788c1e9381e3b675ad"
+    },
+    {
+      "order": 159,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0230-memory-out-of-ram-until-used.patch",
+      "size": 11535,
+      "sha256": "4da779af8ca511d25b3c32c89ef495441e5d428e44bb1277f8b61c4b2dacc6f8"
+    },
+    {
+      "order": 160,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0231-region-bytes-held-in-the-core.patch",
+      "size": 2561,
+      "sha256": "cd6400d793454931a36903ebccc79129ee15a74e42b8890a99e6d92f7245f47e"
+    },
+    {
+      "order": 161,
       "cwd": "Externals/SFML/SFML",
       "hashMode": "lf-normalized",
       "path": "patches/dolphin-wasm/submodules/0001-sfml-emscripten-config.patch",
@@ -1244,7 +1316,7 @@
       "sha256": "f82197a21fe982ad83f6ee7bbf5a03839b1cebd4d64da3eab11263842bf61d89"
     },
     {
-      "order": 153,
+      "order": 162,
       "cwd": "Externals/xxhash/xxHash",
       "hashMode": "lf-normalized",
       "path": "patches/dolphin-wasm/submodules/0002-xxhash-wasm-simd-scalar.patch",

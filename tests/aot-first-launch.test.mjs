@@ -14,7 +14,9 @@ import {
 import { yieldToEventLoop } from "../src/aot-orchestrator.js";
 import { planDol } from "../src/aot-plan.js";
 import { paddedUleb } from "../src/aot-region-module.js";
+import { planRel, readLinkedModules } from "../src/aot-rel.js";
 import { asm, assemble, buildDol } from "./aot-asm.mjs";
+import { linkedMemory, rel } from "./helpers/aot-linked-rel.mjs";
 import { fakeCacheStorage } from "./helpers/fake-cache-storage.mjs";
 
 const TEXT = 0x80003100;
@@ -755,4 +757,76 @@ test("the profile recorder counts a session once, whatever the records in flight
   await Promise.all([record([[0x80003100, 1]]), record([[0x80003104, 1]])]);
   assert.deepEqual(calls, [true, false], "one new session, then additions");
   assert.equal(await record([]), null, "nothing to record");
+});
+
+test("the boot's byte cap is lifted on a machine with memory to spare, and only there", async () => {
+  const { regionBootBytes, REGION_BOOT_BYTES, REGION_BOOT_BYTES_ROOMY } = await import("../src/aot-orchestrator.js");
+  assert.equal(REGION_BOOT_BYTES, 192 << 20);
+  assert.ok(REGION_BOOT_BYTES_ROOMY >= 4 * REGION_BOOT_BYTES);
+  for (const gb of [8, 16]) assert.equal(regionBootBytes(gb), REGION_BOOT_BYTES_ROOMY, `${gb} GB`);
+  for (const gb of [undefined, null, NaN, 0.5, 2, 4, "many"]) assert.equal(regionBootBytes(gb), REGION_BOOT_BYTES, String(gb));
+  const worker = await (await import("node:fs/promises")).readFile(new URL("../src/upstream-discio-worker.js", import.meta.url), "utf8");
+  assert.match(worker, /maxBootBytes: regionBootBytes\(self\.navigator\?\.deviceMemory\),/);
+});
+
+// REL planned from the disc but not linked yet.
+function planWithRel() {
+  const plan = makePlan();
+  plan.rels.push(planRel(rel().bytes, { name: "m.rel" }));
+  return plan;
+}
+
+test("a REL the game linked: its regions are translated at its address and cached; the next launch loads them back", async () => {
+  const p = profile();
+  const { read32, labels } = linkedMemory();
+  const linked = () => readLinkedModules(read32);
+  const first = launch(p, { plan: planWithRel() });
+  await first.flow.installBeforeBoot();
+  assert.equal((await first.flow.linkModules(linked(), read32)).pending, true, "no plan before the first run");
+  await first.flow.start();
+  const fromDol = first.translator.translated.length;
+  const report = await first.flow.linkModules(linked(), read32);
+  assert.equal(report.modules, 1);
+  assert.ok(report.units >= 1);
+  assert.deepEqual([report.cached, report.translate], [0, report.units]);
+  await first.flow.start(); // waits for the run that linkModules started
+  assert.deepEqual(first.translator.translated.slice(fromDol).sort(), [labels.prolog, labels.helper, labels.vfunc].sort());
+  assert.equal((await first.flow.linkModules(linked(), read32)).units, 0, "the same module at the same address adds nothing");
+  assert.equal(ofType(first.flow, "link").length, 1);
+
+  const second = launch(p, { plan: planWithRel() });
+  await second.flow.installBeforeBoot();
+  await second.flow.start();
+  const before = second.retained.size;
+  const again = await second.flow.linkModules(linked(), read32);
+  assert.deepEqual([again.units, again.cached, again.translate], [report.units, report.units, 0]);
+  assert.equal(second.retained.size, before + report.units, "loaded from the cache");
+  assert.equal(second.translator.translated.length, 0, "nothing translated");
+});
+
+test("a REL linked while the optimisation runs joins that run, right after the module in hand", async () => {
+  const p = profile();
+  const { read32, labels } = linkedMemory();
+  const t = launch(p, { plan: planWithRel(), translator: standInTranslator({ delayMs: 20 }) });
+  await t.flow.installBeforeBoot();
+  const run = t.flow.start();
+  while (!t.translator.translated.length) await new Promise((resolve) => setTimeout(resolve, 1));
+  const report = await t.flow.linkModules(readLinkedModules(read32), read32);
+  assert.equal(report.translate, report.units);
+  await run;
+  const done = ofType(t.flow, "done");
+  assert.equal(done.length, 1, "one run");
+  const order = t.translator.translated;
+  assert.ok(order.indexOf(labels.helper) < order.length - 8, "before the rest of the disc's functions");
+});
+
+test("a linked module whose code is not the disc's REL is left to the JIT, with an error event", async () => {
+  const p = profile();
+  const t = launch(p, { plan: planWithRel() });
+  await t.flow.installBeforeBoot();
+  await t.flow.start();
+  const { read32 } = linkedMemory({ corrupt: true });
+  const report = await t.flow.linkModules(readLinkedModules(read32), read32);
+  assert.deepEqual([report.modules, report.units], [0, 0]);
+  assert.match(ofType(t.flow, "error").at(-1).message, /^rel 7: the linked code is not the disc's$/);
 });

@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   PipelinePrewarm, PREWARM_FORMAT, PREWARM_IDLE_SESSIONS, descriptorFromSpec, parsePrewarmFile, pipelineSpec,
-  requestedWgpuPipelinePrewarm, specKey, wgslHash
+  requestedWgpuAsyncPipelines, requestedWgpuPipelinePrewarm, specKey, wgslHash
 } from "../src/wgpu-pipeline-prewarm.js";
 
 // An OPFS directory in memory: the calls PipelinePrewarm makes.
@@ -88,6 +88,12 @@ test("wgpuprewarm is on unless the page says 0", () => {
   assert.equal(requestedWgpuPipelinePrewarm(""), true);
   assert.equal(requestedWgpuPipelinePrewarm("?video=wgpu&wgpuprewarm=1"), true);
   assert.equal(requestedWgpuPipelinePrewarm("?wgpuprewarm=0"), false);
+});
+
+test("wgpuasync is on unless the page says 0", () => {
+  assert.equal(requestedWgpuAsyncPipelines(""), true);
+  assert.equal(requestedWgpuAsyncPipelines("?video=wgpu&wgpuasync=1"), true);
+  assert.equal(requestedWgpuAsyncPipelines("?wgpuasync=0"), false);
 });
 
 test("a spec carries the descriptor as data and rebuilds the same descriptor", () => {

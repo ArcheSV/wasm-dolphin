@@ -283,3 +283,40 @@ test("aot discovery: data-only entries do not stop a scanned table; a masked tab
   assert.deepEqual(table(l.d0).targets, [l.d0, l.d1, l.d2], "its 3 cases, though the data scan knew them first");
   assert.deepEqual([table(l.m0)?.bound, table(l.m0)?.targets], ["mask", [l.m0, l.m1, l.m2]], "the masked table keeps its 3 valid entries");
 });
+
+// Register save routine as compilers emit it: one entry per register, one return.
+const stw = (s, a, off) => (36 << 26) | (s << 21) | (a << 16) | (off & 0xffff);
+function saveRun() {
+  const text = assemble(TEXT, [
+    "entry", at("save29", (pc, t) => asm.bl(pc, t)), at("save30", (pc, t) => asm.bl(pc, t)), at("save31", (pc, t) => asm.bl(pc, t)),
+    at("caller", (pc, t) => asm.bl(pc, t)), at("after", (pc, t) => asm.bl(pc, t)), asm.blr(),
+    "save29", stw(29, 11, -12),
+    "save30", stw(30, 11, -8),
+    "save31", stw(31, 11, -4), asm.blr(),
+    "caller", asm.li(3, 1), at("save31", (pc, t) => asm.bl(pc, t)),
+    "after", asm.li(3, 2), asm.blr()
+  ]);
+  const { image, entryPoint } = imageFromDol(buildDol({ textAddr: TEXT, text: text.words, entry: text.labels.entry }));
+  return { l: text.labels, image, r: discover(image, { entryPoints: [{ addr: entryPoint, source: "dol-entry" }] }) };
+}
+
+test("aot discovery: a routine entered at several of its instructions is one function, the others its inner entries", async () => {
+  const { planModule, validatePlan, buildPlan } = await import("../src/aot-plan.js");
+  const { l, image, r } = saveRun();
+  assert.deepEqual(r.innerEntries, [l.save30, l.save31]);
+  const m = planModule(r, { read32: (a) => image.read32(a) });
+  const save = m.functions.find((f) => f.entry === l.save29);
+  assert.deepEqual(save.ranges, [[l.save29, l.caller]], "to its return");
+  assert.deepEqual(save.extraEntries, [l.save30, l.save31]);
+  assert.ok(!m.functions.some((f) => f.entry === l.save30 || f.entry === l.save31), "not functions of their own");
+  validatePlan(buildPlan({ modules: [m] }));
+});
+
+test("aot discovery: a function that ends on a call does not take the next one", async () => {
+  const { planModule } = await import("../src/aot-plan.js");
+  const { l, image, r } = saveRun();
+  const m = planModule(r, { read32: (a) => image.read32(a) });
+  assert.deepEqual(m.functions.find((f) => f.entry === l.caller).ranges, [[l.caller, l.after]]);
+  assert.deepEqual(m.functions.find((f) => f.entry === l.after).ranges, [[l.after, l.after + 8]]);
+  assert.ok(!r.innerEntries.includes(l.after));
+});

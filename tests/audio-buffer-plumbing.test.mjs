@@ -10,7 +10,14 @@ import test from "node:test";
 test("?audiobuffer: 40 ms by default when the worklet can run, the core's 80 ms otherwise, a value in range overrides", async () => {
   const { requestedAudioBufferMs } = await import("../src/core-host.js");
   const able = { crossOriginIsolated: true, SharedArrayBuffer, AudioWorkletNode: function () {} };
-  const q = (search, g = able) => requestedAudioBufferMs(search, g);
+  const q = (search, g = able, engine = "unknown") => requestedAudioBufferMs(search, g, engine);
+  // rate control on: V8, SpiderMonkey or ?audiorate=1
+  assert.equal(q("", able, "v8"), 80);
+  assert.equal(q("", able, "spidermonkey"), 80);
+  assert.equal(q("?audiorate=1"), 80);
+  assert.equal(q("?audiorate=0", able, "v8"), 40);
+  assert.equal(q("?audiobuffer=40", able, "v8"), 40);
+  assert.equal(q("?audiotransport=legacy", able, "v8"), 0);
   // 40 ms by default with the worklet (the 2026-10-28 pairs); the core's
   // 80 ms with ?audiotransport=legacy; an out-of-range value is ignored
   assert.equal(q(""), 40);

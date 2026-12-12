@@ -1,0 +1,93 @@
+diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
+--- a/Source/Core/VideoCommon/Fifo.cpp
++++ b/Source/Core/VideoCommon/Fifo.cpp
+@@ -5,6 +5,7 @@
+ #include "VideoCommon/WasmGpuSyncDiag.h"
+ 
+ #include <atomic>
++#include <chrono>
+ #include <thread>
+ #include <cstring>
+ 
+@@ -59,6 +60,32 @@ std::atomic<u32> g_s27_sentinel{0};
+ 
+ static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+ 
++// Spins instead of sleeping: a browser worker on Windows sleeps at least 15.6 ms.
++// It cannot deadlock, because the GPU work never waits on the CPU thread.
++static u64 WaitForGpuWork(const std::atomic<bool>& busy, const char* what)
++{
++  using Clock = std::chrono::steady_clock;
++  constexpr auto SPIN_LIMIT = std::chrono::milliseconds(100);
++  constexpr auto SLEEP_STEP = std::chrono::microseconds(50);
++  const auto start = Clock::now();
++  auto now = start;
++  auto next_log = start + std::chrono::seconds(1);
++  while (busy.load())
++  {
++    if (now - start >= SPIN_LIMIT)
++      std::this_thread::sleep_for(SLEEP_STEP);
++    now = Clock::now();
++    if (now >= next_log)
++    {
++      WARN_LOG_FMT(COMMANDPROCESSOR, "{} is still decoding after {} s", what,
++                   std::chrono::duration_cast<std::chrono::seconds>(now - start).count());
++      next_log += std::chrono::seconds(1);
++    }
++  }
++  return static_cast<u64>(
++      std::chrono::duration_cast<std::chrono::microseconds>(now - start).count());
++}
++
+ FifoManager::FifoManager(Core::System& system) : m_system{system}
+ {
+ }
+@@ -125,22 +152,7 @@ bool FifoManager::PauseForSavestate()
+   auto& stats = m_savestate_pause_stats;
+   if (busy && m_gpu_mainloop.IsDone())
+     stats.done_while_active.fetch_add(1, std::memory_order_relaxed);
+-  const auto start = std::chrono::steady_clock::now();
+-  auto next_log = start + std::chrono::seconds(1);
+-  while (m_payload_active.load())
+-  {
+-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+-    const auto now = std::chrono::steady_clock::now();
+-    if (now >= next_log)
+-    {
+-      WARN_LOG_FMT(COMMANDPROCESSOR, "Savestate: a GPU payload is still decoding after {} s",
+-                   std::chrono::duration_cast<std::chrono::seconds>(now - start).count());
+-      next_log += std::chrono::seconds(1);
+-    }
+-  }
+-  const u64 waited_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+-                                             std::chrono::steady_clock::now() - start)
+-                                             .count());
++  const u64 waited_us = WaitForGpuWork(m_payload_active, "Savestate: a GPU payload");
+   stats.count.fetch_add(1, std::memory_order_relaxed);
+   if (busy)
+     stats.busy.fetch_add(1, std::memory_order_relaxed);
+@@ -156,23 +168,7 @@ void FifoManager::WaitForFifoChunk()
+     return;
+   if (!m_chunk_active.load())
+     return;
+-  // The chunk waits on the render worker at most, never on the CPU thread.
+-  const auto start = std::chrono::steady_clock::now();
+-  auto next_log = start + std::chrono::seconds(1);
+-  while (m_chunk_active.load())
+-  {
+-    std::this_thread::sleep_for(std::chrono::microseconds(20));
+-    const auto now = std::chrono::steady_clock::now();
+-    if (now >= next_log)
+-    {
+-      WARN_LOG_FMT(COMMANDPROCESSOR, "GP reads off: a FIFO chunk is still decoding after {} s",
+-                   std::chrono::duration_cast<std::chrono::seconds>(now - start).count());
+-      next_log += std::chrono::seconds(1);
+-    }
+-  }
+-  const u64 waited_us = static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+-                                             std::chrono::steady_clock::now() - start)
+-                                             .count());
++  const u64 waited_us = WaitForGpuWork(m_chunk_active, "GP reads off: a FIFO chunk");
+   auto& stats = m_savestate_pause_stats;
+   stats.read_disable_waits.fetch_add(1, std::memory_order_relaxed);
+   if (waited_us > stats.read_disable_max_us.load(std::memory_order_relaxed))

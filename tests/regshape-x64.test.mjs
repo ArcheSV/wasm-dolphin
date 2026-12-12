@@ -55,7 +55,7 @@ test("regions, oracle programs with the x64 shape: interpreter and regions agree
 // prologue would leave this test red.
 // The mask the digest was measured with: production before #322 turned
 // 0183's bit 27 on (the sample's code with it on is another code).
-const MASK_BEFORE_0183 = PRODUCTION_DISABLE_MASK & ~(1 << 27);
+const MASK_BEFORE_0183 = PRODUCTION_DISABLE_MASK & ~(1 << 27) & ~(1 << 23); // direct branches (bit 23) came later too
 // Translated code embeds the absolute address of static globals of the core
 // (i32.const the heap relocs do not cover: 1,339,340 and 1,339,596 on main
 // de9e2d4a), so any patch that adds static data ahead of them shifted the
@@ -92,8 +92,8 @@ export function staticNormalizedCode(code, { low, high, base }) {
   return Uint8Array.from(out);
 }
 // Same digest on the core before 0203 (080da515) and on main de9e2d4a
-// (raw digests c005124c and ce8ff6ca).
-const MODE_OFF_DIGEST = "db66f5e64305dedd62bbb9d885fd2698a15162d4cb8c930f64b83c387774a071";
+// (raw digests c005124c and ce8ff6ca). Updated since for FPRs in locals, which change every block.
+const MODE_OFF_DIGEST = "259f88e7f967c3eb631018cfb8e3c417863e0d97b7ac5582cdff452243347dc5";
 test("mode off translates byte for byte as before 0184; bit 28 changes the code", { skip }, () => {
   const r = makeRng(0x1840ff);
   const h = createHash("sha256");

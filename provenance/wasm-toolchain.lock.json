@@ -2,8 +2,8 @@
   "schemaVersion": 1,
   "platform": "win32-x64",
   "node": {
-    "version": "24.12.0",
-    "sha256": "2ffe3acc0458fdde999f50d11809bbe7c9b7ef204dcf17094e325d26ace101d8",
+    "version": "24.15.0",
+    "sha256": "3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5",
     "candidates": [
       "%ProgramFiles%/nodejs/node.exe"
     ]
@@ -24,7 +24,7 @@
   },
   "cmake": {
     "version": "4.3.2",
-    "sha256": "9eb660bd159bb79ae45110b4af67392bb510c9be3e91e01f3ba3c8254436fe3c",
+    "sha256": "3e53feb6cd0bee65a7ab9169d30a4722e7b04c6d7fe351e58e3a880799dc2fe1",
     "candidates": [
       "%ProgramFiles%/CMake/bin/cmake.exe",
       "%APPDATA%/Python/Python312/Scripts/cmake.exe"
@@ -38,21 +38,21 @@
     ]
   },
   "rust": {
-    "toolchain": "nightly-x86_64-pc-windows-msvc",
+    "toolchain": "nightly-2026-05-15-x86_64-pc-windows-msvc",
     "rustcVersion": "1.97.0-nightly",
     "rustcCommit": "7c3c88f42ad444f4688b865591d84660be4ece2f",
     "rustcSha256": "35fae85c1e5eae99dc2644a545b150d4fb955bd8538d6645ec4fd38c14094bd4",
     "cargoVersion": "1.97.0-nightly",
     "cargoCommit": "a343accce8526b128adc517d33348573d22920a3",
     "cargoSha256": "f81d732063358c4f517b9ab7b24807b8a6eac884c05220a7b184d726fac8bce1",
-    "rustupSha256": "86478e53f769379d7f0ebfa7c9aa97cb76ca92233f79aa2cc0dbee2efaac73c7",
+    "rustupSha256": "00f139da614dced87d3c3d4121c43eebdac3c1bf8a5ee86b9d80dfd71c8d70fd",
     "rustSrcRequired": true,
     "target": "wasm32-unknown-emscripten",
     "rustcCandidates": [
-      "%USERPROFILE%/.rustup/toolchains/nightly-x86_64-pc-windows-msvc/bin/rustc.exe"
+      "%USERPROFILE%/.rustup/toolchains/nightly-2026-05-15-x86_64-pc-windows-msvc/bin/rustc.exe"
     ],
     "cargoCandidates": [
-      "%USERPROFILE%/.rustup/toolchains/nightly-x86_64-pc-windows-msvc/bin/cargo.exe"
+      "%USERPROFILE%/.rustup/toolchains/nightly-2026-05-15-x86_64-pc-windows-msvc/bin/cargo.exe"
     ],
     "rustupCandidates": [
       "%USERPROFILE%/.cargo/bin/rustup.exe"

@@ -65,6 +65,7 @@ export class AotOptimizer extends EventTarget {
     if (!assemble && !assembleOptions) throw new Error("aot-optimizer: assembleOptions (helpers, pcOffset, memoryPages from the core) required");
     this.assemble = assemble ?? ((fragments) => assembleRegion(fragments, assembleOptions).bytes);
     this.chain = Boolean(assembleOptions?.chain); // chained modules have their own keys (region-v2)
+    this.link = assembleOptions?.link ?? null;
     this.compile = compile;
     // install({ key, bytes, entries, layout, members }): hands a compiled module to the
     // core's dispatcher (_DolphinWeb_AotQueueRegion). Optional.
@@ -103,6 +104,7 @@ export class AotOptimizer extends EventTarget {
     this.cursor = 0;
     this.priority = null; // { score: Map<unit, hits> } a run not yet started applies
     this.finished = false; // the last run went through its work (hasWork)
+    this.linked = new Set(); // "<module id>@<link address>"
   }
 
   // A save state just loaded: the guest now runs code the plan's order may
@@ -261,7 +263,7 @@ export class AotOptimizer extends EventTarget {
           members,
           rank: Math.min(...members.map((f) => rankOf.get(f))),
           weight: members.reduce((n, f) => n + functionWeight(f), 0),
-          key: await regionModuleKey(members, { ...this.keyParts, chain: this.chain })
+          key: await regionModuleKey(members, { ...this.keyParts, chain: this.chain, link: this.link })
         });
       }
     }
@@ -272,6 +274,41 @@ export class AotOptimizer extends EventTarget {
     if (this.priority) this.priority.score = null; // new modules: scored again
     this.totalWeight = units.reduce((n, u) => n + u.weight, 0);
     return plan;
+  }
+
+  // Returns the new units of linked REL modules, never stored: their addresses vary per session.
+  async addLinkedModules(modules) {
+    await this.getPlan();
+    const units = [];
+    for (const m of modules) {
+      const id = `${m.id}@${m.linkedAt >>> 0}`;
+      if (this.linked.has(id)) continue;
+      this.linked.add(id);
+      const order = orderedRegions({ modules: [m] }).filter((r) => r.f.hash && r.f.sha256).map((r) => m.functions.indexOf(r.f));
+      for (const group of groupRegions(m, order, { maxFunctions: this.maxFunctions })) {
+        const members = group.map((i) => m.functions[i]);
+        units.push({
+          module: m.id,
+          members,
+          rank: this.regions.length + units.length,
+          weight: members.reduce((n, f) => n + functionWeight(f), 0),
+          key: await regionModuleKey(members, { ...this.keyParts, chain: this.chain, link: this.link })
+        });
+      }
+    }
+    if (!units.length) return units;
+    this.regions = [...this.regions, ...units]; // a new array, so that priorityScore rebuilds its index
+    this.totalWeight += units.reduce((n, u) => n + u.weight, 0);
+    if (this.priority) this.priority.score = null;
+    this.finished = false;
+    return units;
+  }
+
+  // Puts units next in the queue. False when no run is active; a new run picks them up by itself.
+  enqueue(units) {
+    if (!this.todo || this.cancelled) return false;
+    this.todo.splice(this.cursor, 0, ...units);
+    return true;
   }
 
   async openSession() {
@@ -572,8 +609,8 @@ export class AotOptimizer extends EventTarget {
           finishing = schedule(unit, result);
         }
       } finally {
+        this.todo = null; // before the await, so that enqueue() no longer adds to this run
         await finishing;
-        this.todo = null;
       }
       if (!this.cancelled) {
         this.finished = true;

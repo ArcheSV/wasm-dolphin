@@ -94,6 +94,8 @@ export class AudioController {
     // producer's per-FIFO cap is lifted (audio-pcm-producer.js); absent: 20 ms
     const ringLow = Number.parseInt(params.get("audioringlow") || "", 10);
     this.workletRingLowMs = Number.isInteger(ringLow) && ringLow >= 2 && ringLow <= 40 ? ringLow : null;
+    // ?audiostretch=0 goes back to the mixer's loops when the emulator falls behind.
+    this.workletStretch = params.get("audiostretch") !== "0";
     this.chunkFrames = 1024;
     const pumpParam = Number.parseInt(params.get("audiopump") || "", 10);
     this.pumpIntervalMs =
@@ -164,7 +166,7 @@ export class AudioController {
     if (!muted) {
       await this.ensureContext();
       if (this.activeTransport === "worklet") {
-        await this.transportBridge?.({ enabled: true, muted: false, sab: this.workletRing.sab, targetFrames: this.workletTargetFrames(), rateControl: this.workletRateControl, rateMaxPpm: this.workletRateMaxPpm, ringLowMs: this.workletRingLowMs });
+        await this.transportBridge?.({ enabled: true, muted: false, sab: this.workletRing.sab, targetFrames: this.workletTargetFrames(), rateControl: this.workletRateControl, rateMaxPpm: this.workletRateMaxPpm, ringLowMs: this.workletRingLowMs, stretch: this.workletStretch });
         if (!this.workletWatchdog) this.startWorkletWatchdog();
       } else {
         this.startPump();
@@ -174,7 +176,7 @@ export class AudioController {
       this.stopPump();
       this.stopWorkletWatchdog();
       if (this.activeTransport === "worklet") {
-        await this.transportBridge?.({ enabled: true, muted: true, sab: this.workletRing.sab, targetFrames: this.workletTargetFrames(), rateControl: this.workletRateControl, rateMaxPpm: this.workletRateMaxPpm, ringLowMs: this.workletRingLowMs });
+        await this.transportBridge?.({ enabled: true, muted: true, sab: this.workletRing.sab, targetFrames: this.workletTargetFrames(), rateControl: this.workletRateControl, rateMaxPpm: this.workletRateMaxPpm, ringLowMs: this.workletRingLowMs, stretch: this.workletStretch });
       }
     }
     this.update();
@@ -291,6 +293,7 @@ export class AudioController {
         rateControl: this.workletRateControl,
         rateMaxPpm: this.workletRateMaxPpm,
         ringLowMs: this.workletRingLowMs,
+        stretch: this.workletStretch,
       });
       const activated = typeof activation === "object" ? activation?.active : activation;
       if (!activated) {

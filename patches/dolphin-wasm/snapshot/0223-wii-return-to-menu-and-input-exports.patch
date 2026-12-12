@@ -1,0 +1,104 @@
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -934,7 +934,7 @@ if(EMSCRIPTEN AND DOLPHIN_WASM_CORE_SOURCE)
+     "-sSTACK_SIZE=5242880"
+     "-sDEFAULT_PTHREAD_STACK_SIZE=5242880"
+     "-sPTHREAD_POOL_SIZE=16"
+-    "-sEXPORTED_FUNCTIONS=['_CoreInit','_SetVideoBackend','_SetCpuThread','_SetCpuCore','_SetCpuOverclock','_SetEmulationSpeed','_SetPresentationScale','_SetFastSoftwareRaster','_SetSoftwareTevHotCaseMode','_SetPpcWasmJitEnabled','_SetPpcProfileEnabled','_SetCachedInterpreterDisableMask','_GetCachedInterpreterDisableMask','_SetRendererFeatureMask','_GetRendererFeatureMask','_GetFrameRingEntryPtr','_GetFrameRingCapacity','_GetFrameRingEntrySize','_GetFrameRingHead','_GetPpcProfileStats','_BootDisc','_StopCore','_SetCorePaused','_ResetCore','_SaveCoreState','_LoadCoreState','_LoadStateFile','_SaveStateFile','_PumpHostJobs','_GetCoreState','_GetCoreStateName','_GetCoreStatus','_GetCoreTitle','_GetCoreTicksLow','_GetCoreTicksHigh','_GetCoreTicksPerSecond','_GetPPCPC','_GetLastLoadedCoreTicksLow','_GetLastLoadedCoreTicksHigh','_GetLastLoadedPPCPC','_GetLastLoadedCheckpointGeneration','_GetCPUCoreName','_AudioSampleRate','_AudioChannels','_AudioBufferFrames','_AudioBuffer','_MixAudio','_SetAudioMuted','_GetAudioStats','_GetPpcWasmBlockCompileCount','_GetPpcWasmBlockRunCount','_GetPpcWasmHelperStats','_SetWebGpuStateCacheEnabled','_SetWebGpuUboCacheEnabled','_SetWebGpuUboPackEnabled','_SetWebGpuGeometryPackEnabled','_SetWebGpuGeometryRangeEnabled','_SetWebGpuUploadArenaMiB','_SetWebGpuOwnershipTraceEnabled','_AcknowledgeWebGpuOwnershipTraceCapture','_GetWebGpuOwnershipTracePtr','_GetWebGpuOwnershipTraceCapacity','_SetWebGpuProducerProfileEnabled','_SetWebGpuDrawProfileEnabled','_SetWgpuDeepDiagnosticsEnabled','_SetWgpuIdleFifoTailElisionEnabled','_RunWebGpuDenseUboPacketSmoke','_RunWebGpuDenseUboRollbackSmoke','_GetWebGpuDenseUboSmokeError','_GetWebGpuStateCacheStats','_DolphinWeb_RecordModuleUs','_DolphinWeb_RecordInstanceUs','_DolphinWeb_RecordCacheHit','_DolphinWeb_RecordCacheMiss','_TestPpcWasmDirectCandidate','_TestDcbxLoopPattern','_TestPpcWasmDirectCandidateCompiles','_RunPpcWasmMultipleWordMemorySmoke','_RunPpcWasmSinglePrecisionArithmeticSmoke','_RunPpcWasmDoublePrecisionArithmeticSmoke','_RunPpcWasmPairedQuantizedMemorySmoke','_RunPpcWasmFloatCompareSmoke','_GetVideoStats','_RunWasmJitSmoke','_RunPpcWasmAddiSmoke','_RunPpcWasmStateAddiSmoke','_RunPpcWasmDolphinStateAddiSmoke','_RunPpcWasmIntegerBlockSmoke','_MountDisc','_Reset','_SetInputMask','_SetInputState','_RunFrame','_FrameWidth','_FrameHeight','_FrameBuffer','_SaveState','_LoadState','_GetFrame','_GetFrameSignalPtr','_GetGameId','_GetGameTitle','_GetMakerId','_GetPlatform','_GetRegion','_GetDiscNumber','_GetApploaderDate','_GetApploaderSize','_GetBootDolOffset','_GetBootDolSize','_GetFstOffset','_GetFstSize','_GetRawSize','_GetDataSize','_GetRootEntryCount','_GetRootEntryName','_GetRootEntryPath','_GetRootEntryIsDirectory','_GetRootEntryOffset','_GetRootEntrySize','_ReadDisc','_ReadDiscFile','_malloc','_free']"
++    "-sEXPORTED_FUNCTIONS=['_CoreInit','_SetVideoBackend','_SetCpuThread','_SetCpuCore','_SetCpuOverclock','_SetEmulationSpeed','_SetPresentationScale','_SetFastSoftwareRaster','_SetSoftwareTevHotCaseMode','_SetPpcWasmJitEnabled','_SetPpcProfileEnabled','_SetCachedInterpreterDisableMask','_GetCachedInterpreterDisableMask','_SetRendererFeatureMask','_GetRendererFeatureMask','_GetFrameRingEntryPtr','_GetFrameRingCapacity','_GetFrameRingEntrySize','_GetFrameRingHead','_GetPpcProfileStats','_BootDisc','_StopCore','_SetCorePaused','_ResetCore','_SaveCoreState','_LoadCoreState','_LoadStateFile','_SaveStateFile','_PumpHostJobs','_GetCoreState','_GetCoreStateName','_GetCoreStatus','_GetCoreTitle','_GetCoreTicksLow','_GetCoreTicksHigh','_GetCoreTicksPerSecond','_GetPPCPC','_GetLastLoadedCoreTicksLow','_GetLastLoadedCoreTicksHigh','_GetLastLoadedPPCPC','_GetLastLoadedCheckpointGeneration','_GetCPUCoreName','_AudioSampleRate','_AudioChannels','_AudioBufferFrames','_AudioBuffer','_MixAudio','_SetAudioMuted','_GetAudioStats','_GetPpcWasmBlockCompileCount','_GetPpcWasmBlockRunCount','_GetPpcWasmHelperStats','_SetWebGpuStateCacheEnabled','_SetWebGpuUboCacheEnabled','_SetWebGpuUboPackEnabled','_SetWebGpuGeometryPackEnabled','_SetWebGpuGeometryRangeEnabled','_SetWebGpuUploadArenaMiB','_SetWebGpuOwnershipTraceEnabled','_AcknowledgeWebGpuOwnershipTraceCapture','_GetWebGpuOwnershipTracePtr','_GetWebGpuOwnershipTraceCapacity','_SetWebGpuProducerProfileEnabled','_SetWebGpuDrawProfileEnabled','_SetWgpuDeepDiagnosticsEnabled','_SetWgpuIdleFifoTailElisionEnabled','_RunWebGpuDenseUboPacketSmoke','_RunWebGpuDenseUboRollbackSmoke','_GetWebGpuDenseUboSmokeError','_GetWebGpuStateCacheStats','_DolphinWeb_RecordModuleUs','_DolphinWeb_RecordInstanceUs','_DolphinWeb_RecordCacheHit','_DolphinWeb_RecordCacheMiss','_TestPpcWasmDirectCandidate','_TestDcbxLoopPattern','_TestPpcWasmDirectCandidateCompiles','_RunPpcWasmMultipleWordMemorySmoke','_RunPpcWasmSinglePrecisionArithmeticSmoke','_RunPpcWasmDoublePrecisionArithmeticSmoke','_RunPpcWasmPairedQuantizedMemorySmoke','_RunPpcWasmFloatCompareSmoke','_GetVideoStats','_RunWasmJitSmoke','_RunPpcWasmAddiSmoke','_RunPpcWasmStateAddiSmoke','_RunPpcWasmDolphinStateAddiSmoke','_RunPpcWasmIntegerBlockSmoke','_MountDisc','_Reset','_SetInputMask','_SetInputState','_SetWiiInput','_SetWiiNunchukAttached','_SetWiiSystemSettings','_RunFrame','_FrameWidth','_FrameHeight','_FrameBuffer','_SaveState','_LoadState','_GetFrame','_GetFrameSignalPtr','_GetGameId','_GetGameTitle','_GetMakerId','_GetPlatform','_GetRegion','_GetDiscNumber','_GetApploaderDate','_GetApploaderSize','_GetBootDolOffset','_GetBootDolSize','_GetFstOffset','_GetFstSize','_GetRawSize','_GetDataSize','_GetRootEntryCount','_GetRootEntryName','_GetRootEntryPath','_GetRootEntryIsDirectory','_GetRootEntryOffset','_GetRootEntrySize','_ReadDisc','_ReadDiscFile','_malloc','_free']"
+     # WORKERFS and NODEFS are named here so they survive dead-code
+     # elimination. -lworkerfs.js / -lnodefs.js above only make the JS
+     # libraries available to the link; current Emscripten still drops a JS
+@@ -966,6 +966,7 @@ if(EMSCRIPTEN AND DOLPHIN_WASM_CORE_SOURCE)
+   # filters them (tools/gamesettings-filter.mjs: GameCube discs, allowlisted
+   # keys only) into the build tree and passes the directory here.
+   if(DOLPHIN_WEB_GAMESETTINGS_DIR)
++    file(TO_CMAKE_PATH "${DOLPHIN_WEB_GAMESETTINGS_DIR}" DOLPHIN_WEB_GAMESETTINGS_DIR)
+     target_link_options(dolphin_web_core PRIVATE
+       "SHELL:--embed-file ${DOLPHIN_WEB_GAMESETTINGS_DIR}@/dolphin-sys/GameSettings"
+     )
+diff --git a/Source/Core/Core/IOS/ES/ES.cpp b/Source/Core/Core/IOS/ES/ES.cpp
+--- a/Source/Core/Core/IOS/ES/ES.cpp
++++ b/Source/Core/Core/IOS/ES/ES.cpp
+@@ -32,6 +32,10 @@
+ #include "Core/System.h"
+ #include "DiscIO/Enums.h"
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" void DolphinWeb_RequestReturnToMenu();
++#endif
++
+ namespace IOS::HLE
+ {
+ namespace
+@@ -418,8 +422,14 @@ bool ESDevice::LaunchPPCTitle(u64 title_id)
+   {
+     if (title_id == Titles::SYSTEM_MENU)
+     {
++#ifdef __EMSCRIPTEN__
++      // There is no Wii Menu here; the embedding page shows its own.
++      DolphinWeb_RequestReturnToMenu();
++      return false;
++#else
+       PanicAlertFmtT("Could not launch the Wii Menu because it is missing from the NAND.\n"
+                      "The emulated software will likely hang now.");
++#endif
+     }
+     else
+     {
+diff --git a/Source/Core/Core/IOS/STM/STM.cpp b/Source/Core/Core/IOS/STM/STM.cpp
+--- a/Source/Core/Core/IOS/STM/STM.cpp
++++ b/Source/Core/Core/IOS/STM/STM.cpp
+@@ -12,8 +12,37 @@
+ #include "Core/HW/Memmap.h"
+ #include "Core/System.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include "Common/CommonPaths.h"
++#include "Common/NandPaths.h"
++#include "Core/Boot/Boot.h"
++#include "Core/CommonTitles.h"
++#include "Core/IOS/FS/FileSystem.h"
++#include "Core/IOS/Uids.h"
++
++extern "C" void DolphinWeb_RequestReset();
++extern "C" void DolphinWeb_RequestReturnToMenu();
++#endif
++
+ namespace IOS::HLE
+ {
++#ifdef __EMSCRIPTEN__
++// Older SDKs return to the Wii Menu by writing state.dat and doing a hot reset.
++constexpr u8 SHUTDOWN_RETURN_MENU = 3;
++
++static bool IsReturningToMenu(Kernel& ios)
++{
++  const auto file = ios.GetFS()->OpenFile(PID_KERNEL, PID_KERNEL,
++                                          Common::GetTitleDataPath(Titles::SYSTEM_MENU) + "/" WII_STATE,
++                                          FS::Mode::Read);
++  if (!file)
++    return false;
++  StateFlags state{};
++  const auto read = file->Read(&state, 1);
++  return read && *read == 1 && state.type == SHUTDOWN_RETURN_MENU;
++}
++#endif
++
+ static std::unique_ptr<IOCtlRequest> s_event_hook_request;
+ 
+ std::optional<IPCReply> STMImmediateDevice::IOCtl(const IOCtlRequest& request)
+@@ -44,6 +73,13 @@ std::optional<IPCReply> STMImmediateDevice::IOCtl(const IOCtlRequest& request)
+   case IOCTL_STM_HOTRESET:
+     INFO_LOG_FMT(IOS_STM, "{} - IOCtl:", GetDeviceName());
+     INFO_LOG_FMT(IOS_STM, "    IOCTL_STM_HOTRESET");
++#ifdef __EMSCRIPTEN__
++    // "Reset" in a game's HOME Menu, or "Wii Menu" on older SDKs.
++    if (IsReturningToMenu(GetEmulationKernel()))
++      DolphinWeb_RequestReturnToMenu();
++    else
++      DolphinWeb_RequestReset();
++#endif
+     break;
+ 
+   case IOCTL_STM_VIDIMMING:  // (Input: 20 bytes, Output: 20 bytes)

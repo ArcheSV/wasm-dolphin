@@ -1,4 +1,5 @@
 import { consumeAudioPcm, openAudioPcmRing } from "./audio-pcm-ring.js";
+import { TimeStretcher } from "./audio-time-stretch.js";
 
 const ProcessorBase = globalThis.AudioWorkletProcessor ?? class {};
 
@@ -11,6 +12,7 @@ export class DolphinPcmProcessor extends ProcessorBase {
       underrunFrames: 0,
       flushed: false,
       epoch: 0,
+      stretcher: new TimeStretcher(),
     };
   }
 

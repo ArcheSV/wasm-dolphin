@@ -269,7 +269,7 @@ test("retry after the mount: refused again -> the legacy pump back when sound is
   const { readFile } = await import("node:fs/promises");
   const app = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
   const mount = app.slice(app.indexOf("async function mountFile("));
-  const mounted = mount.indexOf("await host.mountFile(file)");
+  const mounted = mount.indexOf("await host.mountFile(file"); // also matches a call with options
   const retry = mount.indexOf("await audio.retryWorkletTransport()");
   assert.ok(mounted > 0 && retry > mounted, "mountFile retries the worklet after the disc is mounted");
   assert.ok(retry < mount.indexOf("host.start()"), "before the emulation starts");
