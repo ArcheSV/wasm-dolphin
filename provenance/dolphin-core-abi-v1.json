@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
   "abiVersion": 1,
-  "coreId": "sha256:35400b411249a6369c5653df9ceff54a2879eea0921a633eabfe26d1620ec9e6",
+  "coreId": "sha256:3bd908425281e8a376cbd02e702eb9a20ead42d7f5466bbaab5006113851b5f0",
   "upstreamCommit": "e22551eae1c84a7e4d0b6a5c519ef4ed4ef69df1",
   "artifacts": [
     {
       "path": "cores/dolphin/dolphin-core-upstream.js",
       "hashMode": "lf-normalized",
-      "size": 291841,
-      "sha256": "a1d570438e9aa2a5dc97403834b8e6693b98f80dc2f0f701e516406eb5e4cbce"
+      "size": 292900,
+      "sha256": "3585260a68af7406c2e40f72530b20b79a9293c7a8d453f47d535f196ce0f43a"
     },
     {
       "path": "cores/dolphin/dolphin-core-upstream.wasm",
-      "size": 13256670,
-      "sha256": "35400b411249a6369c5653df9ceff54a2879eea0921a633eabfe26d1620ec9e6"
+      "size": 13599716,
+      "sha256": "3bd908425281e8a376cbd02e702eb9a20ead42d7f5466bbaab5006113851b5f0"
     }
   ],
   "contractSources": [
@@ -44,38 +44,38 @@
     {
       "path": "core/upstream/dolphin_web_core.cpp",
       "hashMode": "lf-normalized",
-      "size": 80536,
-      "sha256": "c9fe8f882df26ec00a32ad8bac90940a27ee79754a37931c310ec2dc0fb435d5"
+      "size": 89738,
+      "sha256": "5002b2322a1fc6081408ed6398f787783fd248ce402eec96b73c7eabc2b01ae1"
     },
     {
       "path": "src/app.js",
       "hashMode": "lf-normalized",
-      "size": 49666,
-      "sha256": "04e861f7c4fa4de96726ac109993c984cb80b547976b99c7c48cb4e2b6d02af7"
+      "size": 50072,
+      "sha256": "de850177d005f4a46069045eb11e41b14c0b6a9712db69bda8e58c2c9df2a550"
     },
     {
       "path": "src/audio.js",
       "hashMode": "lf-normalized",
-      "size": 22328,
-      "sha256": "d23c30f470864db23cb340d097f10e09c8892b4cc9da8afa90f10e435acebd14"
+      "size": 22574,
+      "sha256": "e8c10350889c7efdd719366311289f6087a4d996b9f6b8191ffc5ee6e8ba212e"
     },
     {
       "path": "src/audio-pcm-ring.js",
       "hashMode": "lf-normalized",
-      "size": 11481,
-      "sha256": "80e78a2cf5187d859915a3f449f88d5db7e35cf881bf57c9f842bc71c1d3a6db"
+      "size": 12912,
+      "sha256": "1cd103afca63a08dbac6787c8966caa300597e10cf262862c6e0adb54a644fe2"
     },
     {
       "path": "src/audio-pcm-producer.js",
       "hashMode": "lf-normalized",
-      "size": 19769,
-      "sha256": "3e2e53711f8badd0067e05909db5660eb065f0a2910d3215bbc88398869d6a28"
+      "size": 20425,
+      "sha256": "a947fc16a8b48402f7ec70003913bbb850058b67006ef3ba32dd1963689afa6d"
     },
     {
       "path": "src/audio-worklet-processor.js",
       "hashMode": "lf-normalized",
-      "size": 838,
-      "sha256": "30095d01d380741be97b540ed77490ad9e12b076d7c0712d67c0cc96346fc139"
+      "size": 933,
+      "sha256": "c0ebfc9be746e60630efaec3e4020adf5833f8eaa4d52fdf6d68515dba355932"
     },
     {
       "path": "src/causal-telemetry.js",
@@ -86,8 +86,8 @@
     {
       "path": "src/core-host.js",
       "hashMode": "lf-normalized",
-      "size": 104104,
-      "sha256": "6704fac52fe0a1316ad49fb94639f1d611564b6c91dc8eee3d972f31ec7940c9"
+      "size": 106707,
+      "sha256": "d0b1d4b3c9e214e1c20414515a32b084bc69e320436332cbedb0a14386feebf9"
     },
     {
       "path": "src/diagnostic-log-filter.js",
@@ -140,8 +140,8 @@
     {
       "path": "src/upstream-discio-worker.js",
       "hashMode": "lf-normalized",
-      "size": 795843,
-      "sha256": "c0e33bb973494e1dffa22f1f8a01d8be81e0f82e35ec78546eb10c2b5547c5ac"
+      "size": 807105,
+      "sha256": "fa49a3e03de740f3cb632ad3b70e933e5b5d0772e997b4dc62cc221aa20ab56f"
     },
     {
       "path": "src/wgpu-renderer-worker-probe.js",
@@ -164,14 +164,14 @@
     {
       "path": "src/upstream-worker-adapter.js",
       "hashMode": "lf-normalized",
-      "size": 64057,
-      "sha256": "102c8e00b2b8b92849b0ab5214fe104c4138421f5faf534d5651ffbbc9da63df"
+      "size": 65550,
+      "sha256": "f928c394889e12919162217d7eff4b3ecb1121989b4237c261e9c9586d3f6d4b"
     },
     {
       "path": "src/upstream-worker-protocol.js",
       "hashMode": "lf-normalized",
-      "size": 4372,
-      "sha256": "be7658e2128513d0cbb9f8e67f285b21d076c1144af3d6b3d018490952293b8f"
+      "size": 4389,
+      "sha256": "077b56bef4d32de9d32a8ca3459a22313c9ea6ee15596dc3164347a55d578455"
     },
     {
       "path": "src/wgpu-pass-state-cache.js",
@@ -372,6 +372,8 @@
     "_DolphinWeb_AotClearCacheForTest",
     "_DolphinWeb_AotDispatchRegionForTest",
     "_DolphinWeb_AotForgetRegionsForTest",
+    "_DolphinWeb_AotHeldRegionBytes",
+    "_DolphinWeb_AotInlineLeavesForTest",
     "_DolphinWeb_AotInvalidateForTest",
     "_DolphinWeb_AotInvalidateForcedForTest",
     "_DolphinWeb_AotKeyParts",
@@ -401,6 +403,7 @@
     "_DolphinWeb_AotSetLoadWindowForTest",
     "_DolphinWeb_AotSetReadyWaitForTest",
     "_DolphinWeb_AotSetSleepWaitForTest",
+    "_DolphinWeb_AotTestGatherPipe",
     "_DolphinWeb_AotTestInterpretOne",
     "_DolphinWeb_AotTestLoadState",
     "_DolphinWeb_AotTestRam",
@@ -504,10 +507,12 @@
     "_DolphinWeb_RecordInstanceUs",
     "_DolphinWeb_RecordModuleUs",
     "_DolphinWeb_RecordWasmCompileError",
+    "_DolphinWeb_RegionBlockProfile",
     "_DolphinWeb_RegionCallDepthForTest",
     "_DolphinWeb_RegionCallStats",
     "_DolphinWeb_RegionChainHelper",
     "_DolphinWeb_RegionGuardRefusals",
+    "_DolphinWeb_RegionLinkLayout",
     "_DolphinWeb_SetAudioBufferMs",
     "_DolphinWeb_SetCodeSpaceMiB",
     "_DolphinWeb_SetDiscReadStatsEnabled",
@@ -662,6 +667,9 @@
     "_SetWebGpuUploadArenaMiB",
     "_SetWgpuDeepDiagnosticsEnabled",
     "_SetWgpuIdleFifoTailElisionEnabled",
+    "_SetWiiInput",
+    "_SetWiiNunchukAttached",
+    "_SetWiiSystemSettings",
     "_SetXfbFastPaths",
     "_StopCore",
     "_TestDcbxLoopPattern",
@@ -710,6 +718,8 @@
       "mixAudio",
       "mountFile",
       "pause",
+      "readDiscFiles",
+      "readDiscRange",
       "rendererDiagnostics",
       "replacePresenterCanvas",
       "reset",
@@ -722,6 +732,9 @@
       "setEnhancements",
       "setInputMask",
       "setInputState",
+      "setSpeed",
+      "setWiiInput",
+      "setWiiNunchuk",
       "start",
       "stop",
       "streamCapture",
@@ -730,6 +743,7 @@
       "validationAotCacheProbe",
       "validationAudioTrace",
       "validationBeginWgpuRendererProbeMeasurement",
+      "validationBlockProfile",
       "validationCaptureAtVi",
       "validationDropSampler",
       "validationEnableGpuSyncDiag",
@@ -744,6 +758,7 @@
       "validationLoseWebGpuDevice",
       "validationPcSampler",
       "validationReadAotProgress",
+      "validationReadAsyncPipelines",
       "validationReadAudioQueue",
       "validationReadAxHleStats",
       "validationReadCoreProgress",
