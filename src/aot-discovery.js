@@ -86,7 +86,8 @@ export function discover(image, {
   gapFill = true,
   maxTableEntries = SCAN_TABLE_MAX,
   exclude = [], // [[start, end)] never treated as code (hint sheets)
-  knownTables = [] // [{ site, table, count, kind? }] from hint sheets
+  knownTables = [], // [{ site, table, count, kind? }] from hint sheets
+  externalBranches = new Set() // addresses of relocated branches to another module (a REL's tail calls)
 } = {}) {
   const flags = new Flags(image);
   const entries = new Map(); // addr -> { confidence, sources:Set }
@@ -327,7 +328,7 @@ export function discover(image, {
               calls.push(flow.target);
               if (commit) callTargets.add(flow.target >>> 0);
             }
-          } else if (!flow.link) {
+          } else if (!flow.link && !externalBranches.has(a >>> 0)) {
             bad = !commit || bad; // branch out of the image: fine for known code, suspicious for a guess
           }
         } else if (flow.kind === FLOW_INDIRECT || (flow.kind === FLOW_RETURN && flow.link)) {
@@ -491,6 +492,17 @@ export function discover(image, {
   if (trialAdded) speculate();
 
   stats.trialSteps = trialBudgetTotal - Math.max(trialBudget, 0);
+  // The data is scanned once, before gap filling finds some switches: their table words were
+  // taken for code pointers then. A case known only from data stays in its switch's function.
+  for (const t of jumpTables.values()) {
+    for (const target of t.targets) {
+      const e = entries.get(target);
+      if (e && [...e.sources].every((s) => s === "data")) {
+        entries.delete(target);
+        stats.casesKeptInFunction = (stats.casesKeptInFunction ?? 0) + 1;
+      }
+    }
+  }
   // Pointers kept are those to accepted code (a rejected guess is not code).
   const pointers = [...codePointers].filter((a) => flags.get(a) & F_CODE).sort((a, b) => a - b);
   return { ...buildResult({ image, flags, entries, jumpTables, indirectSites, badStops, stats }), codePointers: pointers };

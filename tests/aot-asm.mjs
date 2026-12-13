@@ -66,23 +66,30 @@ export function buildDol({ textAddr, text, dataAddr = 0, data = [], entry }) {
 
 // REL (version 1) with sections [null, text(exec), data] and relocations
 // against itself: relocs = [{ section, offset, type, targetSection, addend }].
-export function buildRel({ id, text, data = [], prolog, relocs = [] }) {
+// dolRelocs: relocations against the DOL (import of module 0), with absolute addends.
+export function buildRel({ id, text, data = [], prolog, relocs = [], dolRelocs = [] }) {
   const textBytes = wordsToBytes(text), dataBytes = wordsToBytes(data);
   const headerSize = 0x40, numSections = 3;
   const sectionTable = headerSize;
   const textOff = sectionTable + numSections * 8;
   const dataOff = textOff + textBytes.length;
   const impOff = dataOff + dataBytes.length;
-  const relOff = impOff + 8;
-  const sorted = [...relocs].sort((a, b) => a.section - b.section || a.offset - b.offset);
-  const entries = [];
-  let section = -1, last = 0;
-  for (const r of sorted) {
-    if (r.section !== section) { entries.push([0, 202, r.section, 0]); section = r.section; last = 0; }
-    entries.push([r.offset - last, r.type, r.targetSection, r.addend]);
-    last = r.offset;
-  }
-  entries.push([0, 203, 0, 0]);
+  const imports = dolRelocs.length ? 2 : 1;
+  const relOff = impOff + 8 * imports;
+  const run = (list) => {
+    const sorted = [...list].sort((a, b) => a.section - b.section || a.offset - b.offset);
+    const out = [];
+    let section = -1, last = 0;
+    for (const r of sorted) {
+      if (r.section !== section) { out.push([0, 202, r.section, 0]); section = r.section; last = 0; }
+      out.push([r.offset - last, r.type, r.targetSection ?? 0, r.addend]);
+      last = r.offset;
+    }
+    out.push([0, 203, 0, 0]);
+    return out;
+  };
+  const own = run(relocs);
+  const entries = [...own, ...(dolRelocs.length ? run(dolRelocs) : [])];
   const out = new Uint8Array(relOff + entries.length * 8);
   const v = new DataView(out.buffer);
   v.setUint32(0x00, id, false);
@@ -91,7 +98,7 @@ export function buildRel({ id, text, data = [], prolog, relocs = [] }) {
   v.setUint32(0x1c, 1, false);
   v.setUint32(0x24, relOff, false);
   v.setUint32(0x28, impOff, false);
-  v.setUint32(0x2c, 8, false);
+  v.setUint32(0x2c, 8 * imports, false);
   out[0x30] = 1;
   v.setUint32(0x34, prolog, false);
   v.setUint32(sectionTable + 8, textOff | 1, false);
@@ -102,6 +109,10 @@ export function buildRel({ id, text, data = [], prolog, relocs = [] }) {
   out.set(dataBytes, dataOff);
   v.setUint32(impOff, id, false);
   v.setUint32(impOff + 4, relOff, false);
+  if (dolRelocs.length) {
+    v.setUint32(impOff + 8, 0, false);
+    v.setUint32(impOff + 12, relOff + own.length * 8, false);
+  }
   entries.forEach(([delta, type, sect, addend], i) => {
     v.setUint16(relOff + i * 8, delta, false);
     out[relOff + i * 8 + 2] = type;

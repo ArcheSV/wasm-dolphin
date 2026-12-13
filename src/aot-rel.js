@@ -101,25 +101,29 @@ const synthAddr = (section, offset) => (SYNTH_BASE + section * SYNTH_STRIDE + of
 export const synthToLocal = (addr) => ({ section: ((addr - SYNTH_BASE) >>> 0) >>> 24, offset: (addr - SYNTH_BASE) & 0xffffff });
 
 // Copy the module's sections at the synthetic layout and apply relocations
-// against itself (synthetic) and the DOL (absolute). Relocations against
-// other RELs stay as on disc: the code there is unknown until linked.
+// against itself (synthetic) and the DOL (absolute). Branches to other
+// modules, the DOL included, are pointed out of the image (bla 0): a call
+// left as on disc reads "bl ." and would invent a function, and a branch into
+// the DOL cannot reach it from the synthetic addresses.
 export function synthImage(rel) {
   const copies = rel.sections.map((s) => (s.bss || !s.size ? null : rel.bytes.slice(s.offset, s.offset + s.size)));
   const relocWords = rel.sections.map(() => new Set());
+  // Legitimate calls and tail calls out of the module, for discovery.
+  const externalBranches = new Set();
+  const pointOutOfImage = (buf, r) => {
+    const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    v.setUint32(r.offset, (v.getUint32(r.offset, false) & 0xfc000001) | 2, false);
+    externalBranches.add(synthAddr(r.section, r.offset & ~3));
+  };
   for (const imp of rel.imports) {
     const self = imp.moduleId === rel.header.id;
     if (!self && imp.moduleId !== 0) {
-      // Target unknown until linked. A call left as on disc reads "bl ." and
-      // would invent a function: point it out of the image (bla 0) so the
-      // call is seen and ignored.
+      // Target unknown until linked: only the branches are touched.
       for (const r of imp.relocs) {
         const buf = copies[r.section];
         if (!buf || r.offset + 4 > buf.length) continue;
         relocWords[r.section].add(r.offset & ~3);
-        if (r.type === R_PPC_REL24 || r.type === R_PPC_ADDR24) {
-          const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          v.setUint32(r.offset, (v.getUint32(r.offset, false) & 0xfc000001) | 2, false);
-        }
+        if (r.type === R_PPC_REL24 || r.type === R_PPC_ADDR24) pointOutOfImage(buf, r);
       }
       continue;
     }
@@ -127,6 +131,10 @@ export function synthImage(rel) {
       const buf = copies[r.section];
       if (!buf || r.offset + 4 > buf.length && r.type !== R_PPC_ADDR16_LO && r.type !== R_PPC_ADDR16_HI && r.type !== R_PPC_ADDR16_HA) continue;
       relocWords[r.section].add(r.offset & ~3);
+      if (!self && (r.type === R_PPC_REL24 || r.type === R_PPC_ADDR24)) {
+        pointOutOfImage(buf, r);
+        continue;
+      }
       const S = self ? synthAddr(r.targetSection, r.addend) : r.addend >>> 0;
       const P = synthAddr(r.section, r.offset);
       applyReloc(buf, r.offset, r.type, S, P);
@@ -136,7 +144,7 @@ export function synthImage(rel) {
   rel.sections.forEach((s, i) => {
     if (copies[i]) segments.push({ start: synthAddr(i, 0), bytes: copies[i], exec: s.exec, name: `rel-s${i}` });
   });
-  return { image: new GuestImage(segments), relocWords: relocWords.map((set) => [...set].sort((a, b) => a - b)) };
+  return { image: new GuestImage(segments), relocWords: relocWords.map((set) => [...set].sort((a, b) => a - b)), externalBranches };
 }
 
 function applyReloc(buf, off, type, S, P) {
@@ -198,13 +206,13 @@ function outsideEntries(result, f, blocks) {
 // plus everything discovery reaches (relocated calls, vtables in data).
 export function planRel(relBytes, { name = "", options = {} } = {}) {
   const rel = parseRel(relBytes);
-  const { image, relocWords } = synthImage(rel);
+  const { image, relocWords, externalBranches } = synthImage(rel);
   const entryPoints = [];
   const h = rel.header;
   for (const [sect, off, source] of [[h.prologSection, h.prolog, "rel-prolog"], [h.epilogSection, h.epilog, "rel-epilog"], [h.unresolvedSection, h.unresolved, "rel-unresolved"]]) {
     if (sect && rel.sections[sect]?.exec) entryPoints.push({ addr: synthAddr(sect, off), source, confidence: CONF_ROOT });
   }
-  const result = discover(image, { ...options, entryPoints });
+  const result = discover(image, { ...options, entryPoints, externalBranches });
   const local = (a) => { const l = synthToLocal(a); return [l.section, l.offset]; };
   const blocks = result.blocks;
   const original = (section, off) => {

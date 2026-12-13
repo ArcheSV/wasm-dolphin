@@ -180,6 +180,42 @@ test("aot discovery: outside entries of a region (table targets, code pointers)"
   assert.deepEqual(m.functions.find((f) => f.entry === l.func_a).extraEntries, []);
 });
 
+test("aot discovery: the cases of a switch found by gap filling stay in its function", async () => {
+  // The data scan meets the table words before gap filling finds the switch that uses them.
+  const tableAddr = DATA;
+  const text = assemble(TEXT, [
+    "entry", asm.blr(),
+    0,
+    "switcher",
+    asm.cmplwi(3, 2),
+    at("sw_default", (pc, t) => asm.bgt(pc, t)),
+    asm.lis(4, ha(tableAddr)),
+    asm.slwi2(0, 3),
+    asm.addi(4, 4, lo(tableAddr)),
+    asm.lwzx(0, 4, 0),
+    asm.mtctr(0),
+    asm.bctr(),
+    "case0", asm.li(3, 0), at("join", (pc, t) => asm.b(pc, t)),
+    "case1", asm.li(3, 1), at("join", (pc, t) => asm.b(pc, t)),
+    "case2", asm.li(3, 2), at("join", (pc, t) => asm.b(pc, t)),
+    "sw_default", asm.li(3, -1),
+    "join", asm.blr()
+  ]);
+  const l = text.labels;
+  const dol = buildDol({ textAddr: TEXT, text: text.words, dataAddr: DATA, data: [l.case0, l.case1, l.case2], entry: l.entry });
+  const { image, entryPoint } = imageFromDol(dol);
+  const r = discover(image, { entryPoints: [{ addr: entryPoint, source: "dol-entry" }] });
+  const byEntry = new Map(r.functions.map((f) => [f.entry, f]));
+  assert.ok(byEntry.has(l.switcher));
+  for (const c of [l.case0, l.case1, l.case2]) assert.ok(!byEntry.has(c), "a case is not a function of its own");
+  const blockOf = (a) => r.blocks.start.findIndex((s, i) => a >= s && a < r.blocks.end[i]);
+  const sw = r.functions.findIndex((f) => f.entry === l.switcher);
+  for (const a of [l.case0, l.case2, l.join]) assert.equal(r.blocks.func[blockOf(a)], sw);
+  const { planModule } = await import("../src/aot-plan.js");
+  const planned = planModule(r, { read32: (a) => image.read32(a) }).functions.find((f) => f.entry === l.switcher);
+  assert.deepEqual(planned.extraEntries, [l.case0, l.case1, l.case2]);
+});
+
 // Performance guards (review P2-3, P2-4): hostile shapes must stay linear.
 test("aot discovery: many code pointers into a run that ends on junk stay linear", () => {
   const N = 50000;
