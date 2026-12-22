@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { BENCH_DETOURS, benchFigures, benchVerdict, browserName, wasmBenchModule } from "../src/embed-stats.js";
+import { BENCH_DETOURS, benchFigures, benchVerdict, browserName, cpuThreadLoad, wasmBenchModule } from "../src/embed-stats.js";
 import { statsReport } from "../src/embed-report.js";
 
 test("the benchmark module is the loop it says: a multiply, an add, a load and detours that change nothing", () => {
@@ -42,12 +42,18 @@ test("a measure gives the best and the median of its later calls, and the panel 
   assert.match(benchVerdict({ best: 7.7, typical: 20 }), /UNOPTIMISED/, "unoptimised code first: it is the cause to remove");
 });
 
+test("the CPU thread's load says how much of it waits for the disc", () => {
+  assert.equal(cpuThreadLoad({ cpuThreadBusy: 0.98, discWait: 0.64 }), "98% (64% waiting for the disc)");
+  assert.equal(cpuThreadLoad({ cpuThreadBusy: 0.98, discWait: 0.01 }), "98%");
+  assert.equal(cpuThreadLoad({ cpuThreadBusy: null, discWait: null }), "-");
+});
+
 test("a report carries the panel's figures as whole numbers and the audio underruns since the last one", () => {
-  const frame = { gameSpeed: 46.7, coreFps: 27.6, newFramesPerSec: null, presentationFps: 29.4, cpuThreadBusy: 0.996, gpuThreadBusy: 0.72, replayBusy: null };
+  const frame = { gameSpeed: 46.7, coreFps: 27.6, newFramesPerSec: null, presentationFps: 29.4, cpuThreadBusy: 0.996, gpuThreadBusy: 0.72, replayBusy: null, discWait: 0.641 };
   const audio = { activeTransport: "worklet", underrunCount: 14, latencyMs: 61.4, pumpGapMaxMs: 33.26 };
   const report = statsReport({ frame, aot: { state: "partial", fraction: 0.968 }, audio, underrunsBefore: 9, wasm: { best: 1.149, typical: 1.204 }, tickMs: 1.52, adapter: "nvidia", focus: { focused: true, pageFocused: true, visible: true } });
   assert.deepEqual(report, {
-    speed: 47, gameFps: 28, shownFps: 29, cpu: 100, gpu: 72, render: null, aot: "partial 97%",
+    speed: 47, gameFps: 28, shownFps: 29, cpu: 100, discWait: 64, gpu: 72, render: null, aot: "partial 97%",
     focused: true, pageFocused: true, visible: true,
     audio: { transport: "worklet", underruns: 5, latencyMs: 61, pumpGapMaxMs: 33 },
     wasmBest: 1.15, wasmNow: 1.2, tickMs: 1.5, adapter: "nvidia"

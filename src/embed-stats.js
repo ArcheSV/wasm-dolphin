@@ -123,6 +123,10 @@ export function browserName({ userAgentData, userAgent = "" } = navigator) {
 }
 
 const percent = (share) => (share == null ? "-" : `${Math.round(share * 100)}%`);
+// A disc that is slow to read shows up as a busy CPU thread.
+const DISC_WAIT_SHOWN = 0.05;
+export const cpuThreadLoad = ({ cpuThreadBusy, discWait }) =>
+  percent(cpuThreadBusy) + (discWait >= DISC_WAIT_SHOWN ? ` (${percent(discWait)} waiting for the disc)` : "");
 const number = (value, digits = 0) => (Number.isFinite(value) ? value.toFixed(digits) : "-");
 
 export function wireStatsPanel({ panel, host, lastFrame }) {
@@ -146,7 +150,7 @@ export function wireStatsPanel({ panel, host, lastFrame }) {
     void host.adapter.aotStatus?.().then((status) => { aot = status; }, () => {});
     panel.textContent = [
       `speed ${number(frame.gameSpeed)}%   game ${number(frame.coreFps)} fps   shown ${number(frame.newFramesPerSec ?? frame.presentationFps)} fps`,
-      `cpu thread ${percent(frame.cpuThreadBusy)}   gpu thread ${percent(frame.gpuThreadBusy)}   render ${percent(frame.replayBusy)}`,
+      `cpu thread ${cpuThreadLoad(frame)}   gpu thread ${percent(frame.gpuThreadBusy)}   render ${percent(frame.replayBusy)}`,
       `${host.videoBackend}   ${host.enhancements.internalResolution}x   ${host.cpuThread ? "dual" : "single"} core   ${navigator.hardwareConcurrency} threads`,
       `aot ${aot ? `${aot.state} ${number(aot.fraction * 100)}%` : "-"}   timer tick ${number(tickMs, 1)} ms`,
       `${browserName()}   wasm ${number(wasm.best, 2)} ns/pass   now ${number(wasm.typical, 2)}${wasm.best == null ? "" : benchVerdict(wasm)}`

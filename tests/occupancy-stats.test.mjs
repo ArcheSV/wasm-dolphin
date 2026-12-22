@@ -6,6 +6,7 @@ import {
   cpuThreadBusyShare,
   createBusyClock,
   createOccupancyMeter,
+  discWaitShare,
   gpuThreadBusyShare,
   HEADROOM_LAYOUT_BYTES,
   readHeadroomStats,
@@ -87,6 +88,13 @@ test("cpuThreadBusyShare: missing or off counters give null", () => {
   assert.equal(cpuThreadBusyShare(cpu(1e6, 0), null, 500), null);
   assert.equal(cpuThreadBusyShare({ on: false }, cpu(1e6, 0), 500), null, "turned on during the window");
   assert.equal(cpuThreadBusyShare(cpu(1e6, 0), { on: false }, 500), null);
+});
+
+test("discWaitShare: the CPU thread's waits for the disc over its window, null without the counter or after a reset", () => {
+  assert.equal(discWaitShare(cpu(1e6, 0), cpu(1.5e6, 0), 1e5, 4.2e5, 500), 0.64);
+  assert.equal(discWaitShare(cpu(1e6, 0), cpu(1.5e6, 0), 1e5, 1e5, 500), 0);
+  assert.equal(discWaitShare(cpu(1e6, 0), cpu(1.5e6, 0), null, 1e5, 500), null);
+  assert.equal(discWaitShare(cpu(1e6, 0), cpu(1.5e6, 0), 4e5, 1e5, 500), null);
 });
 
 test("gpuThreadBusyShare: the harness's GPU work (work - consumer wait - present sleep) over the CPU window", () => {
@@ -176,21 +184,21 @@ test("xfbCopiesPerSec: null for a reset in between, missing or off counters", ()
 
 test("the meter: null on the first window and after a reset, then the shares of each span", () => {
   const m = createOccupancyMeter();
-  const none = { cpuThreadBusy: null, gpuThreadBusy: null, replayBusy: null, xfbCopiesPerSec: null };
+  const none = { cpuThreadBusy: null, gpuThreadBusy: null, replayBusy: null, discWait: null, xfbCopiesPerSec: null };
   const h = (w, sleep, work, copies = 0) => ({ ...cpu(w, sleep), gpuWorkUs: work, xfbCopies: copies });
   assert.deepEqual(m.window({ atMs: 1000, headroom: h(1e6, 5e5, 1e5, 10), busyMs: 10 }), none);
-  assert.deepEqual(m.window({ atMs: 1500, headroom: h(1.5e6, 8e5, 4e5, 14), busyMs: 110 }), { cpuThreadBusy: 0.4, gpuThreadBusy: 0.6, replayBusy: 0.2, xfbCopiesPerSec: 8 });
+  assert.deepEqual(m.window({ atMs: 1500, headroom: h(1.5e6, 8e5, 4e5, 14), busyMs: 110 }), { cpuThreadBusy: 0.4, gpuThreadBusy: 0.6, replayBusy: 0.2, discWait: null, xfbCopiesPerSec: 8 });
   assert.deepEqual(m.window({ atMs: 2000, headroom: null, busyMs: null }), none);
   assert.deepEqual(m.window({ atMs: 2500, headroom: h(2.5e6, 1e6, 6e5), busyMs: 160 }), none);
   m.reset();
   assert.deepEqual(m.window({ atMs: 3000, headroom: h(3e6, 1e6, 7e5), busyMs: 170 }), none);
-  assert.deepEqual(m.window({ atMs: 3500, headroom: h(3.5e6, 1.25e6, 7e5), busyMs: 220 }), { cpuThreadBusy: 0.5, gpuThreadBusy: null, replayBusy: 0.1, xfbCopiesPerSec: 0 });
+  assert.deepEqual(m.window({ atMs: 3500, headroom: h(3.5e6, 1.25e6, 7e5), busyMs: 220 }), { cpuThreadBusy: 0.5, gpuThreadBusy: null, replayBusy: 0.1, discWait: null, xfbCopiesPerSec: 0 });
 });
 
 test("the worker reads the counters once per window, turns the headroom counters on once, never resets them under the harness", () => {
   assert.match(worker, /import \{ createBusyClock, createOccupancyMeter, readHeadroomStats \} from "\.\/occupancy-stats\.js";/);
   const fps = worker.slice(worker.indexOf("function updatePresentationFps()"), worker.indexOf("function readOccupancyCounters()"));
-  assert.match(fps, /\(\{ newFramesPerSec, newFramesProducedPerSec \} = wgpuNewFrames\.window\(profileElapsedMs\)\);\n\s+\(\{ cpuThreadBusy, gpuThreadBusy, replayBusy, xfbCopiesPerSec \} = occupancyMeter\.window\(\{ atMs: now, \.\.\.readOccupancyCounters\(\) \}\)\);/);
+  assert.match(fps, /\(\{ newFramesPerSec, newFramesProducedPerSec \} = wgpuNewFrames\.window\(profileElapsedMs\)\);\n\s+\(\{ cpuThreadBusy, gpuThreadBusy, replayBusy, discWait, xfbCopiesPerSec \} = occupancyMeter\.window\(\{ atMs: now, \.\.\.readOccupancyCounters\(\) \}\)\);/);
   const read = worker.slice(worker.indexOf("function readOccupancyCounters()"), worker.indexOf("function checkBootStallWatchdog()"));
   // read only (-1); a reset (0) only while off, once per core
   assert.match(read, /readHeadroomStats\(m\.HEAPU8\.buffer, stats\(-1\) >>> 0\)/);
@@ -200,7 +208,7 @@ test("the worker reads the counters once per window, turns the headroom counters
   assert.doesNotMatch(read, /harnessEnabled/);
   // the worker's busy time: the clock plus the pool's remap callbacks, with a WebGPU replay
   // (one function, read by the occupancy window and by the drop sampler's replayBusyMs column)
-  assert.match(read, /return \{ headroom, busyMs: occupancyBusyMs\(\) \};/);
+  assert.match(read, /return \{ headroom, busyMs: occupancyBusyMs\(\), discWaitUs: discWaitTotalUs\(\) \};/);
   assert.match(read, /function occupancyBusyMs\(\) \{\n\s+return webGpuCmdRing && renderGpu && !wgpuReplayFatal \? workerBusy\.totalMs\(\) \+ occupancyRemapMs\(\) : null;\n\}/);
   // The pool's remap callbacks (getMappedRange) run outside any drain: counted, across pools.
   const remap = worker.slice(worker.indexOf("function occupancyRemapMs()"), worker.indexOf("function readOccupancyCounters()"));
@@ -208,8 +216,8 @@ test("the worker reads the counters once per window, turns the headroom counters
   assert.match(remap, /return occupancyRemapBaseMs \+ pool\.remapCallbackTotalMs\(\);/);
   // reset at boot, sent with the frame stats
   const reset = worker.slice(worker.indexOf("function resetPresentationBuffer()"), worker.indexOf("function readDetailedCoreStat("));
-  assert.match(reset, /occupancyMeter\.reset\(\);\n\s+cpuThreadBusy = null;\n\s+gpuThreadBusy = null;\n\s+replayBusy = null;\n\s+xfbCopiesPerSec = null;/);
-  for (const field of ["cpuThreadBusy,", "gpuThreadBusy,", "replayBusy,", "xfbCopiesPerSec,"]) assert.ok(worker.includes(`    ${field}\n`), field);
+  assert.match(reset, /occupancyMeter\.reset\(\);\n\s+cpuThreadBusy = null;\n\s+gpuThreadBusy = null;\n\s+replayBusy = null;\n\s+discWait = null;\n\s+xfbCopiesPerSec = null;/);
+  for (const field of ["cpuThreadBusy,", "gpuThreadBusy,", "replayBusy,", "discWait,", "xfbCopiesPerSec,"]) assert.ok(worker.includes(`    ${field}\n`), field);
 });
 
 test("the worker times its product entry points with one busy clock", () => {
@@ -237,7 +245,7 @@ test("the adapter keeps the occupancy fields and the XFB copy rate, null include
   assert.deepEqual(read(), [null, null, null, null]);
   adapter.applyFrame({ frame: 10, cpuThreadBusy: 0.42, gpuThreadBusy: 0.9, replayBusy: 0.1, xfbCopiesPerSec: 7.5 });
   assert.deepEqual(read(), [0.42, 0.9, 0.1, 7.5]);
-  adapter.applyFrame({ frame: 11, cpuThreadBusy: null, gpuThreadBusy: null, replayBusy: null, xfbCopiesPerSec: null });
+  adapter.applyFrame({ frame: 11, cpuThreadBusy: null, gpuThreadBusy: null, replayBusy: null, discWait: null, xfbCopiesPerSec: null });
   assert.deepEqual(read(), [null, null, null, null]);
   // an older worker does not send them: nothing changes
   adapter.applyFrame({ frame: 12, cpuThreadBusy: 0.5, gpuThreadBusy: 0.6, xfbCopiesPerSec: 60 });

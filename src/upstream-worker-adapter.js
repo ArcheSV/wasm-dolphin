@@ -425,6 +425,7 @@ export class UpstreamWorkerAdapter {
     this.cpuThreadBusy = null;
     this.gpuThreadBusy = null;
     this.replayBusy = null;
+    this.discWait = null;
     // XFB copies per second of the last window (any renderer); null when unavailable.
     this.xfbCopiesPerSec = null;
     this.visualChangeFps = 0;
@@ -1582,7 +1583,7 @@ export class UpstreamWorkerAdapter {
       if (key in response) this[key] = Number.isFinite(response[key]) ? response[key] : null;
     }
     // Same for the occupancy shares and the XFB copy rate (src/occupancy-stats.js): null is a value.
-    for (const key of ["cpuThreadBusy", "gpuThreadBusy", "replayBusy", "xfbCopiesPerSec"]) {
+    for (const key of ["cpuThreadBusy", "gpuThreadBusy", "replayBusy", "discWait", "xfbCopiesPerSec"]) {
       if (key in response) this[key] = Number.isFinite(response[key]) ? response[key] : null;
     }
     if (Number.isFinite(response.visualChangeFps)) {

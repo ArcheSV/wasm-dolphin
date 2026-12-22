@@ -837,6 +837,7 @@ let occupancyHeadroomModule = null; // the core the counters were turned on in
 let cpuThreadBusy = null;
 let gpuThreadBusy = null;
 let replayBusy = null;
+let discWait = null;
 // XFB copies per second of the same window (src/occupancy-stats.js): the game
 // images made, with any renderer; null when unavailable.
 let xfbCopiesPerSec = null;
@@ -5215,10 +5216,8 @@ async function mountFile(file, wii = {}) {
   fs.mount(resolveWorkerFs(moduleInstance), { blobs: [{ name: safeName, data: file }] }, WORKERFS_MOUNT_DIR);
   mounted = true;
   if (discReadaheadEnabled) readDiscAhead(resolveWorkerFs(moduleInstance));
-  if (harnessEnabled) {
-    timeDiscReads(resolveWorkerFs(moduleInstance));
-    moduleInstance._DolphinWeb_SetDiscReadStatsEnabled?.(1);
-  }
+  if (harnessEnabled) timeDiscReads(resolveWorkerFs(moduleInstance));
+  moduleInstance._DolphinWeb_SetDiscReadStatsEnabled?.(1);
   noteDiscReads(resolveWorkerFs(moduleInstance));
   // P6: the disc's key for the region cache is read from this File only when
   // a region cache is first opened, never during boot: this worker serves the
@@ -5379,6 +5378,7 @@ function resetPresentationBuffer() {
   cpuThreadBusy = null;
   gpuThreadBusy = null;
   replayBusy = null;
+  discWait = null;
   xfbCopiesPerSec = null;
   visualFrameHash = 0;
   lastVisualFrameHash = 0;
@@ -5869,6 +5869,7 @@ function framePayload({ forceCausalTelemetry = false } = {}) {
     cpuThreadBusy,
     gpuThreadBusy,
     replayBusy,
+    discWait,
     // XFB copies per second of the last window: the game images made, any
     // renderer (src/occupancy-stats.js); null when unavailable.
     xfbCopiesPerSec,
@@ -7006,7 +7007,7 @@ function updatePresentationFps() {
     presentationWindowDropCount = presentationDropsSinceFps;
     visualChangeFps = Math.round((visualChangesSincePresentationFps * 1000) / profileElapsedMs);
     ({ newFramesPerSec, newFramesProducedPerSec } = wgpuNewFrames.window(profileElapsedMs));
-    ({ cpuThreadBusy, gpuThreadBusy, replayBusy, xfbCopiesPerSec } = occupancyMeter.window({ atMs: now, ...readOccupancyCounters() }));
+    ({ cpuThreadBusy, gpuThreadBusy, replayBusy, discWait, xfbCopiesPerSec } = occupancyMeter.window({ atMs: now, ...readOccupancyCounters() }));
     if (collectMetrics) {
       frameProfileStats = formatProfileWindow(profileElapsedMs);
       lastStructuredProfileWindow = stageWindowFromProfile(profileWindow, profileElapsedMs);
@@ -7061,7 +7062,21 @@ function readOccupancyCounters() {
       occupancyHeadroomModule = m;
     }
   }
-  return { headroom, busyMs: occupancyBusyMs() };
+  return { headroom, busyMs: occupancyBusyMs(), discWaitUs: discWaitTotalUs() };
+}
+
+// What the CPU thread has waited for disc reads in all, null without the counter.
+let discStatsPtr = 0, discStatsModule = null;
+function discWaitTotalUs() {
+  const m = moduleInstance;
+  if (!m?._DolphinWeb_DiscReadStats || !m._malloc || !coreBoot.accepted) return null;
+  if (discStatsModule !== m) {
+    discStatsPtr = m._malloc(40);
+    discStatsModule = m;
+  }
+  m._DolphinWeb_DiscReadStats(discStatsPtr);
+  const [low, high] = new Uint32Array(m.HEAPU8.buffer, discStatsPtr + 28, 2);
+  return low + high * 2 ** 32;
 }
 
 // The worker's busy time: its timed entry points (workerBusy) and the

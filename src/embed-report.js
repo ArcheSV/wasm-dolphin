@@ -16,6 +16,7 @@ export function statsReport({ frame, aot, audio, underrunsBefore = 0, wasm, tick
     gameFps: rounded(frame.coreFps),
     shownFps: rounded(frame.newFramesPerSec ?? frame.presentationFps),
     cpu: share(frame.cpuThreadBusy),
+    discWait: share(frame.discWait),
     gpu: share(frame.gpuThreadBusy),
     render: share(frame.replayBusy),
     aot: aot ? `${aot.state} ${Math.round(aot.fraction * 100)}%` : null,

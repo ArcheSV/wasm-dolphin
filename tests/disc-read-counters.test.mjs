@@ -17,14 +17,15 @@ test("0151 times the DVD thread's reads and the CPU thread's waits for them", as
 
 test("the worker times its own service of those reads, harness only", async () => {
   const w = await read("../src/upstream-discio-worker.js");
-  assert.match(w, /if \(harnessEnabled\) \{\n\s*timeDiscReads\(resolveWorkerFs\(moduleInstance\)\);/);
+  assert.match(w, /if \(harnessEnabled\) timeDiscReads\(resolveWorkerFs\(moduleInstance\)\);/);
   assert.match(w, /ops\.read = function timedRead\(stream, buffer, offset, length, position\) \{/);
   assert.match(w, /case "validationReadDiscReads":\n\s*return harnessDiscReads\(payload\);/);
   assert.match(w, /function harnessDiscReads\(\{ resetMax = false \} = \{\}\) \{\n\s*if \(!harnessEnabled\) return/);
 });
 
-// Off unless the harness is on: in the product neither side times anything.
-test("0151's counters are off unless the harness turns them on", async () => {
+// The page turns the core's counters on for the F2 panel (discWaitShare); the worker's own
+// timing above stays with the harness.
+test("0151's counters are off until the page turns them on, for every disc", async () => {
   const patch = await read("../patches/dolphin-wasm/snapshot/0151-disc-read-counters.patch");
   const added = patch.split("\n").filter((l) => l.startsWith("+")).join("\n");
   assert.match(added, /std::atomic<bool> s_disc_read_stats\{false\};/);
@@ -35,7 +36,7 @@ test("0151's counters are off unless the harness turns them on", async () => {
   assert.match(added, /if \(time_read\)\n\+\s*\{\n\+\s*const u64 read_us = request\.realtime_done_us - read_started_us;/);
   assert.match(added, /if \(time_wait\)\n\+\s*\{/);
   const w = await read("../src/upstream-discio-worker.js");
-  assert.match(w, /if \(harnessEnabled\) \{\n\s*timeDiscReads\(resolveWorkerFs\(moduleInstance\)\);\n\s*moduleInstance\._DolphinWeb_SetDiscReadStatsEnabled\?\.\(1\);/);
+  assert.match(w, /\n {2}moduleInstance\._DolphinWeb_SetDiscReadStatsEnabled\?\.\(1\);/);
 });
 
 // Patch 0154: a window's maxima (both sides) start over on request.

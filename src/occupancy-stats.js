@@ -133,6 +133,14 @@ export function xfbCopiesPerSec(prev, cur, hostMs) {
   return Math.round((d * 1e7) / dWindow) / 10;
 }
 
+// The part of cpuThreadBusy spent waiting for a disc read, over the same window. The DVD
+// thread's counter in the core, in µs (null without it).
+export function discWaitShare(prev, cur, prevWaitUs, curWaitUs, hostMs) {
+  const dWindow = windowDeltaUs(prev, cur, hostMs);
+  if (dWindow == null || prevWaitUs == null || curWaitUs == null || curWaitUs < prevWaitUs) return null;
+  return clampShare(curWaitUs - prevWaitUs, dWindow);
+}
+
 // prevMs, curMs: the worker's cumulative busy time (null when unavailable).
 export function replayBusyShare(prevMs, curMs, hostMs) {
   if (prevMs == null || curMs == null) return null;
@@ -170,18 +178,19 @@ export function createOccupancyMeter() {
   let prev = null;
   return {
     // atMs: host time of the read; headroom: readHeadroomStats(); busyMs:
-    // the worker's cumulative busy time or null.
-    window({ atMs, headroom = null, busyMs = null }) {
+    // the worker's cumulative busy time or null; discWaitUs: discWaitShare's counter.
+    window({ atMs, headroom = null, busyMs = null, discWaitUs = null }) {
       const span = prev ? atMs - prev.atMs : 0;
       const out = prev
         ? {
             cpuThreadBusy: cpuThreadBusyShare(prev.headroom, headroom, span),
             gpuThreadBusy: gpuThreadBusyShare(prev.headroom, headroom, span),
             replayBusy: replayBusyShare(prev.busyMs, busyMs, span),
+            discWait: discWaitShare(prev.headroom, headroom, prev.discWaitUs, discWaitUs, span),
             xfbCopiesPerSec: xfbCopiesPerSec(prev.headroom, headroom, span)
           }
-        : { cpuThreadBusy: null, gpuThreadBusy: null, replayBusy: null, xfbCopiesPerSec: null };
-      prev = { atMs, headroom, busyMs };
+        : { cpuThreadBusy: null, gpuThreadBusy: null, replayBusy: null, discWait: null, xfbCopiesPerSec: null };
+      prev = { atMs, headroom, busyMs, discWaitUs };
       return out;
     },
     reset() {
