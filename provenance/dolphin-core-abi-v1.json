@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
   "abiVersion": 1,
-  "coreId": "sha256:3bd908425281e8a376cbd02e702eb9a20ead42d7f5466bbaab5006113851b5f0",
+  "coreId": "sha256:a7142e654a210d6d687b4b3b0a928203cecb96b90854d11e98d5a82017afc3be",
   "upstreamCommit": "e22551eae1c84a7e4d0b6a5c519ef4ed4ef69df1",
   "artifacts": [
     {
       "path": "cores/dolphin/dolphin-core-upstream.js",
       "hashMode": "lf-normalized",
       "size": 292900,
-      "sha256": "3585260a68af7406c2e40f72530b20b79a9293c7a8d453f47d535f196ce0f43a"
+      "sha256": "a387a8cf44e13ccfbdf0de99022e079854263b55f19aac4d1421399da1ce6040"
     },
     {
       "path": "cores/dolphin/dolphin-core-upstream.wasm",
-      "size": 13599716,
-      "sha256": "3bd908425281e8a376cbd02e702eb9a20ead42d7f5466bbaab5006113851b5f0"
+      "size": 13609053,
+      "sha256": "a7142e654a210d6d687b4b3b0a928203cecb96b90854d11e98d5a82017afc3be"
     }
   ],
   "contractSources": [
@@ -86,8 +86,8 @@
     {
       "path": "src/core-host.js",
       "hashMode": "lf-normalized",
-      "size": 106707,
-      "sha256": "d0b1d4b3c9e214e1c20414515a32b084bc69e320436332cbedb0a14386feebf9"
+      "size": 106787,
+      "sha256": "38f3821b5c206b0e9d2a9c95a131965b0cd0ce29a89aefe3d21066a8351cf98c"
     },
     {
       "path": "src/diagnostic-log-filter.js",
@@ -140,8 +140,8 @@
     {
       "path": "src/upstream-discio-worker.js",
       "hashMode": "lf-normalized",
-      "size": 807105,
-      "sha256": "fa49a3e03de740f3cb632ad3b70e933e5b5d0772e997b4dc62cc221aa20ab56f"
+      "size": 807711,
+      "sha256": "dbb710eb93b0da3b2709badcd631f6c62407adbce4a28eca97b90c084a45b67c"
     },
     {
       "path": "src/wgpu-renderer-worker-probe.js",
@@ -164,8 +164,8 @@
     {
       "path": "src/upstream-worker-adapter.js",
       "hashMode": "lf-normalized",
-      "size": 65550,
-      "sha256": "f928c394889e12919162217d7eff4b3ecb1121989b4237c261e9c9586d3f6d4b"
+      "size": 65588,
+      "sha256": "79344a435afc0ac159ce5a8ab0f8af1d05b809e4624b1ed4f38da5af04bd1d1f"
     },
     {
       "path": "src/upstream-worker-protocol.js",
