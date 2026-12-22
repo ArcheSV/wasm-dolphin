@@ -89,7 +89,7 @@ for (const [label, mask] of MODES) {
   test(`${label}: psq regions match the interpreter, the pair path only without DISABLE_NATIVE_PS`, { skip: regionSkip }, () => {
     const r = makeRng(mask ? 0x9c : 0x9b);
     let ran = 0, pair = 0;
-    for (let k = 0; k < 150; k++) {
+    for (let k = 0; k < 300; k++) {
       const state = randomState(r);
       state[33] = 0; // XER: SO refuses the entry (0111)
       state[37] = 0x00002032;

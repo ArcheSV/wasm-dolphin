@@ -108,7 +108,7 @@ for (const [label, fused] of MODES) {
 const aot = skip ? null : await loadAotCore();
 const regionSkip = skip || (!aot?.has("DolphinWeb_AotTestLoadState") && "core without the region test exports");
 const has = (code, seq) => code.some((_, i) => seq.every((b, j) => code[i + j] === b));
-const ALL_TRUE_I64X2 = [0xfd, 0xc3, 0x01];
+const F64X2_RELAXED_MADD = [0xfd, 0x87, 0x02];
 
 for (const [label, fused] of MODES) {
   test(`${label}: paired FMA regions match the interpreter, the f64x2 path only in its mode`, { skip: modeSkip(regionSkip, fused) }, () => {
@@ -139,7 +139,7 @@ for (const [label, fused] of MODES) {
         assert.ok(!res.trap && !res.error, `program ${k}: ${res.error ?? "trap"}`);
         assert.ok(res.equal, `program ${k}: ${JSON.stringify(res.difference)}`);
         ran += res.got.regionRuns >= 1 ? 1 : 0;
-        vector += has(res.fragment.code, ALL_TRUE_I64X2) ? 1 : 0;
+        vector += has(res.fragment.code, F64X2_RELAXED_MADD) ? 1 : 0;
       }
       assert.ok(ran >= 60, `${ran} regions ran`);
       if (fused) assert.ok(vector >= 60, `the f64x2 path in ${vector} fragments`);

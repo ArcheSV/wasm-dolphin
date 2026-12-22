@@ -1,0 +1,3423 @@
+diff --git a/Source/Core/Core/HW/Memmap.h b/Source/Core/Core/HW/Memmap.h
+--- a/Source/Core/Core/HW/Memmap.h
++++ b/Source/Core/Core/HW/Memmap.h
+@@ -69,6 +69,8 @@ public:
+   ~MemoryManager();
+ 
+   u32 GetRamSizeReal() const { return m_ram_size_real; }
++  // RAM, MEM2 and the L1 cache in one block, as far apart as on the console.
++  bool HasStaticViews() const { return m_static_views; }
+   u32 GetRamSize() const { return m_ram_size; }
+   u32 GetRamMask() const { return m_ram_mask; }
+   u32 GetFakeVMemSize() const { return m_fakevmem_size; }
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -1934,8 +1934,11 @@ extern "C" int DolphinWeb_CachedInterpreterSystem(int state_ptr, u32 inst_hex, u
+     {
+       ppc_state.downcount -= interpreter.SingleStepInner();
+     }
+-    if (ppc_state.pc == back && ppc_state.msr.Hex == msr && ppc_state.Exceptions == 0)
++    if (ppc_state.pc == back && ppc_state.msr.Hex == msr && ppc_state.Exceptions == 0 &&
++        (ppc_state.xer_so_ov & 2) == 0)
++    {
+       return 0;
++    }
+     ppc_state.downcount -= downcount;  // the block's cycles up to the sc, included
+     ++s_wasm_helper_halt_count;
+     return 1;
+@@ -2326,6 +2329,7 @@ struct WasmStateLayout
+   u32 l1_base;
+   u32 l1_size;
+   u32 region_call_offset;  // 0142: PowerPCState::region_call_depth (stats after it)
++  u32 jit_constants_offset;
+ };
+ 
+ constexpr u32 WASM_IMPORT_FASTCHECK_GPFIFO_INDEX = 14;
+@@ -2393,10 +2397,20 @@ struct FusedCr
+   u32 rb = 0;   // with rb_is_reg
+   u32 imm = 0;  // otherwise: the immediate, as an i32
+   BitSet32 gprs;
++  bool is_float = false;  // ps0 of FPRs ra and rb
++  BitSet32 fprs;
+ };
+ thread_local FusedCr t_fused_cr;
+ // The op being emitted in a fragment block (the destination of an Rc=1 op).
+ thread_local const PPCAnalyst::CodeOp* t_region_op = nullptr;
++// Its block's cycles before it, and the GPRs it writes that a later op writes again with no
++// way out of the region in between.
++thread_local u32 t_region_op_cycles = 0;
++thread_local BitSet32 t_region_dead_gprs;
++// GPRs of the function being translated that may point to the hardware or to the locked
++// cache, and those that hold a parameter all along, which may be a pointer to the pipe.
++thread_local BitSet32 t_region_hardware_gprs;
++thread_local BitSet32 t_region_parameter_gprs;
+ 
+ // 0111: the helpers that never write a GPR (by name, so an import added to
+ // WASM_IMPORT_NAMES is treated as writing GPRs until listed here).
+@@ -2433,6 +2447,8 @@ constexpr u32 WASM_FRAME_FP_OFF_LOCAL = 64;
+ // 0183: the MSR before a guarded mtmsr block (DOLPHIN_WEB_ENABLE_REGION_MTMSR_EE),
+ // declared only by a fragment that holds one.
+ constexpr u32 WASM_FRAME_MSR_LOCAL = 65;
++// The same local, in the blocks that end with a call: the call depth across it.
++constexpr u32 WASM_FRAME_DEPTH_LOCAL = WASM_FRAME_MSR_LOCAL;
+ // Test of a block's closing bc. Shares a scratch local that is free between blocks.
+ constexpr u32 WASM_SPLIT_TEST_LOCAL = 3;
+ struct FragmentFrame
+@@ -2462,6 +2478,52 @@ void EmitLoadStateToLocal(std::vector<u8>& body, u32 offset, u32 local)
+   EmitU32Leb(body, local);
+ }
+ 
++constexpr const char* SIDE_EXIT = "side_exit";  // reloc: a br to the fragment's $Rare
++// Where it leaves: the word of the op in MEM1, over the cycles of its block before it.
++constexpr u32 WASM_SIDE_EXIT_LOCAL = 104;
++constexpr u32 SIDE_EXIT_CYCLE_BITS = 9;
++
++void EmitI32Const(std::vector<u8>& body, u32 value);
++void EmitLocalSet(std::vector<u8>& body, u32 index);
++
++// Leaves the region before the op being emitted. False, with nothing emitted, outside region
++// code or where the exit cannot be told: the caller then emits its helper call.
++bool EmitSideExit(std::vector<u8>& body)
++{
++  if (!s_wasm_fragment_relocs || !t_region_op ||
++      t_region_op_cycles >= (1u << SIDE_EXIT_CYCLE_BITS) || (t_region_op->address >> 25) != 0x40)
++  {
++    return false;
++  }
++  const u32 word = (t_region_op->address & 0x01ffffff) >> 2;
++  EmitI32Const(body, word << SIDE_EXIT_CYCLE_BITS | t_region_op_cycles);
++  EmitLocalSet(body, WASM_SIDE_EXIT_LOCAL);
++  body.push_back(0x0c);  // br
++  s_wasm_fragment_relocs->relocs.push_back({body.size(), SIDE_EXIT});
++  EmitPaddedU32Leb(body, 0);
++  return true;
++}
++
++// Whether a base register of the access being emitted is in `gprs`.
++bool RegionAccessUses(BitSet32 gprs)
++{
++  const UGeckoInstruction inst = t_region_op->inst;
++  return gprs[inst.RA] || (inst.OPCD == 31 && gprs[inst.RB]);
++}
++
++// The same for the arm of an access that is not to RAM. Where the function may be talking to
++// the hardware the access stays in the region.
++bool EmitMemorySideExit(std::vector<u8>& body)
++{
++  return t_region_op && !RegionAccessUses(t_region_hardware_gprs) && EmitSideExit(body);
++}
++
++// And for the FP stores, which also fill the pipe through a pointer they are given.
++bool EmitFpStoreSideExit(std::vector<u8>& body)
++{
++  return t_region_op && !RegionAccessUses(t_region_parameter_gprs) && EmitMemorySideExit(body);
++}
++
+ void EmitCallImport(std::vector<u8>& body, u32 index)
+ {
+   // 0135: every helper that takes the state reads and may lower
+@@ -2519,9 +2581,9 @@ void EmitCallImport(std::vector<u8>& body, u32 index)
+ // Block modules keep the constants as they were (same bytes, same keys).
+ constexpr u32 WASM_HEAP_RAM = 0;
+ constexpr u32 WASM_HEAP_L1 = 1;
+-constexpr std::array<const char*, 2> WASM_HEAP_SITE_NAMES = {"ram_base", "l1_base"};
+-
+-void EmitI32Const(std::vector<u8>& body, u32 value);
++// Index: the kind, plus 2 for a memarg offset.
++constexpr std::array<const char*, 3> WASM_HEAP_SITE_NAMES = {"ram_base", "l1_base", "ram_offset"};
++constexpr u32 WASM_HEAP_RAM_OFFSET = 2;
+ 
+ void EmitHeapBase(std::vector<u8>& body, u32 address, u32 kind)
+ {
+@@ -2588,15 +2650,19 @@ inline bool RegCacheGprIndex(u32 offset, u32* out_index)
+ 
+ // Locals of a block body (a fragment's blocks share the function's locals): the frame's
+ // i32 and v128 scratch locals (56..), then 63..65 (WASM_FRAME_*) and the FPR lanes.
+-constexpr std::array<u8, 23> WASM_BLOCK_LOCALS = {0x0b, 0x03, 0x7f, 0x02, 0x7e, 0x01, 0x7c,
++constexpr std::array<u8, 27> WASM_BLOCK_LOCALS = {0x0d, 0x03, 0x7f, 0x02, 0x7e, 0x01, 0x7c,
+                                                   0x01, 0x7f, 0x20, 0x7f, 0x10, 0x7c,
+                                                   0x03, 0x7f, 0x04, 0x7b, 0x03, 0x7f,
+-                                                  0x40, 0x7c, 0x01, 0x7b};
+-// FPR cache: both lanes of each FPR a block uses live in locals, loaded after the GPRs
+-// and stored back with the dirty ones, so chained FP ops do not wait on memory. An access
+-// to half a lane sets raw_touch, and BuildWasmCachedInterpreterBlock emits it without.
+-constexpr u32 WASM_FPR_LOCAL_BASE = 66;  // lane l of FPR i: WASM_FPR_LOCAL_BASE + 2 * i + l
+-constexpr u32 WASM_FPR_V128_LOCAL = WASM_FPR_LOCAL_BASE + 64;  // a pair being loaded or stored
++                                                  0x24, 0x7b, 0x01, 0x7c, 0x01, 0x7d,
++                                                  0x01, 0x7f};
++// FPR cache: each FPR a block uses lives in a v128 local (ps0 in lane 0), loaded after the
++// GPRs and stored back with the dirty ones, so chained FP ops do not wait on memory. An
++// access to half a lane sets raw_touch, and BuildWasmCachedInterpreterBlock emits it without.
++constexpr u32 WASM_FPR_LOCAL_BASE = 66;
++constexpr u32 WASM_V128_SCRATCH_LOCAL_MORE = WASM_FPR_LOCAL_BASE + 32;  // four of them
++constexpr u32 WASM_FPR_LANE_LOCAL = WASM_FPR_LOCAL_BASE + 36;  // f64: a lane being stored
++constexpr u32 WASM_F32_LOCAL = WASM_FPR_LANE_LOCAL + 1;
++static_assert(WASM_SIDE_EXIT_LOCAL == WASM_F32_LOCAL + 1);
+ constexpr u32 FPR_LANE_BYTES = sizeof(u64);
+ constexpr u32 FPR_PAIR_BYTES = sizeof(PowerPC::PairedSingle);
+ struct WasmFprRegCache
+@@ -2604,8 +2670,12 @@ struct WasmFprRegCache
+   bool active = false;
+   bool raw_touch = false;
+   u32 ps_base = 0;        // == layout.ps_offset
+-  bool present[32] = {};  // both lanes loaded after the prologue
+-  bool dirty[64] = {};    // written since loaded; never cleared, like the GPRs'
++  bool present[32] = {};  // lives in a local
++  bool loaded[32] = {};   // its local holds the state's value, or a newer one
++  bool dirty[32] = {};    // written since loaded; never cleared, like the GPRs'
++  // dirty before the op being emitted. A helper call is the other arm of the op's own write,
++  // so it stores these and not that one, whose local may hold nothing yet.
++  bool dirty_before_op[32] = {};
+ };
+ static thread_local WasmFprRegCache s_fpr_rc;
+ // False while a block that set raw_touch is emitted again.
+@@ -2629,11 +2699,10 @@ inline void RegCacheFprTouch(u32 offset)
+     s_fpr_rc.raw_touch = true;
+ }
+ 
+-// Local of the cached lane at `offset`. With `pair`, the offset must be that of a ps0.
+-inline bool RegCacheFprLocal(u32 offset, bool pair, u32* local)
++// The cached FPR of the lane at `offset`, or of the pair that starts there.
++inline bool RegCacheFprLane(u32 offset, bool pair, u32* fpr, u8* lane)
+ {
+-  u32 fpr;
+-  if (!RegCacheFprAt(offset, &fpr))
++  if (!RegCacheFprAt(offset, fpr))
+     return false;
+   const u32 rel = offset - s_fpr_rc.ps_base;
+   if (rel % (pair ? FPR_PAIR_BYTES : FPR_LANE_BYTES) != 0)
+@@ -2641,7 +2710,7 @@ inline bool RegCacheFprLocal(u32 offset, bool pair, u32* local)
+     s_fpr_rc.raw_touch = true;
+     return false;
+   }
+-  *local = WASM_FPR_LOCAL_BASE + rel / FPR_LANE_BYTES;
++  *lane = static_cast<u8>(rel / FPR_LANE_BYTES % 2);
+   return true;
+ }
+ 
+@@ -2649,38 +2718,56 @@ void EmitFprCacheFlushDirty(std::vector<u8>& body)
+ {
+   if (!s_fpr_rc.active)
+     return;
+-  for (u32 lane = 0; lane < 64; ++lane)
++  for (u32 fpr = 0; fpr < 32; ++fpr)
+   {
+-    if (!s_fpr_rc.present[lane / 2] || !s_fpr_rc.dirty[lane])
++    if (!s_fpr_rc.present[fpr] || !s_fpr_rc.dirty_before_op[fpr])
+       continue;
+     EmitLocalGet(body, 0);
+-    EmitLocalGet(body, WASM_FPR_LOCAL_BASE + lane);
+-    body.push_back(0x39);  // f64.store
+-    body.push_back(0x03);
+-    EmitU32Leb(body, s_fpr_rc.ps_base + lane * FPR_LANE_BYTES);
++    EmitLocalGet(body, WASM_FPR_LOCAL_BASE + fpr);
++    body.insert(body.end(), {0xfd, 0x0b, 0x03});  // v128.store
++    EmitU32Leb(body, s_fpr_rc.ps_base + fpr * FPR_PAIR_BYTES);
+   }
+ }
+ 
+-// Used after the prologue and after a helper that may have written the FPR.
++// Used before the first read and after a helper that may have written the FPR.
+ void EmitFprCacheReload(std::vector<u8>& body, int fpr)
+ {
+   if (!s_fpr_rc.active || fpr < 0 || fpr >= 32 || !s_fpr_rc.present[fpr])
+     return;
+-  const u32 ps0 = 2 * static_cast<u32>(fpr);
+-  for (u32 lane = ps0; lane < ps0 + 2; ++lane)
+-  {
+-    EmitLocalGet(body, 0);
+-    body.push_back(0x2b);  // f64.load
+-    body.push_back(0x03);
+-    EmitU32Leb(body, s_fpr_rc.ps_base + lane * FPR_LANE_BYTES);
+-    EmitLocalSet(body, WASM_FPR_LOCAL_BASE + lane);
+-  }
++  s_fpr_rc.loaded[fpr] = true;
++  EmitLocalGet(body, 0);
++  body.insert(body.end(), {0xfd, 0x00, 0x03});  // v128.load
++  EmitU32Leb(body, s_fpr_rc.ps_base + static_cast<u32>(fpr) * FPR_PAIR_BYTES);
++  EmitLocalSet(body, WASM_FPR_LOCAL_BASE + static_cast<u32>(fpr));
+ }
+ 
+ void EmitFprCacheReloadAll(std::vector<u8>& body)
+ {
+   for (int fpr = 0; fpr < 32; ++fpr)
+-    EmitFprCacheReload(body, fpr);
++    if (s_fpr_rc.loaded[fpr])
++      EmitFprCacheReload(body, fpr);
++}
++
++// [state_ptr, f64] -> []: into a lane of a cached FPR.
++void EmitFprCacheSetLane(std::vector<u8>& body, u32 fpr, u8 lane)
++{
++  if (s_wasm_fragment_relocs)
++  {
++    body.push_back(0x22);  // local.tee
++    EmitU32Leb(body, WASM_FPR_LANE_LOCAL);
++    body.insert(body.end(), {0x39, 0x03});  // f64.store
++    EmitU32Leb(body, s_fpr_rc.ps_base + fpr * FPR_PAIR_BYTES + lane * FPR_LANE_BYTES);
++  }
++  else
++  {
++    EmitLocalSet(body, WASM_FPR_LANE_LOCAL);
++    body.push_back(0x1a);  // drop
++  }
++  EmitLocalGet(body, WASM_FPR_LOCAL_BASE + fpr);
++  EmitLocalGet(body, WASM_FPR_LANE_LOCAL);
++  body.insert(body.end(), {0xfd, 0x22, lane});  // f64x2.replace_lane
++  EmitLocalSet(body, WASM_FPR_LOCAL_BASE + fpr);
++  s_fpr_rc.dirty[fpr] = !s_wasm_fragment_relocs;
+ }
+ 
+ // Flush every dirty GPR local back to the guest-state struct. Stack-neutral, so
+@@ -2809,10 +2896,12 @@ void EmitStateLoadU32(std::vector<u8>& body, u32 offset)
+ 
+ void EmitStateLoadF64(std::vector<u8>& body, u32 offset)
+ {
+-  u32 local;
+-  if (RegCacheFprLocal(offset, false, &local))
++  u32 fpr;
++  u8 lane;
++  if (RegCacheFprLane(offset, false, &fpr, &lane))
+   {
+-    EmitLocalGet(body, local);
++    EmitLocalGet(body, WASM_FPR_LOCAL_BASE + fpr);
++    body.insert(body.end(), {0xfd, 0x21, lane});  // f64x2.extract_lane
+     return;
+   }
+   ++s_wasm_emit_state_load_f64_count;
+@@ -2824,12 +2913,12 @@ void EmitStateLoadF64(std::vector<u8>& body, u32 offset)
+ 
+ void EmitStateLoadI64(std::vector<u8>& body, u32 offset)
+ {
+-  u32 local;
+-  if (RegCacheFprLocal(offset, false, &local))
++  u32 fpr;
++  u8 lane;
++  if (RegCacheFprLane(offset, false, &fpr, &lane))
+   {
+-    // Reinterpreting keeps every bit of the lane.
+-    EmitLocalGet(body, local);
+-    body.push_back(0xbd);  // i64.reinterpret_f64
++    EmitLocalGet(body, WASM_FPR_LOCAL_BASE + fpr);
++    body.insert(body.end(), {0xfd, 0x1d, lane});  // i64x2.extract_lane
+     return;
+   }
+   ++s_wasm_emit_state_load_i64_count;
+@@ -2878,6 +2967,15 @@ void EmitStateStoreU32Suffix(std::vector<u8>& body, u32 offset)
+     // §28cx C1: stack is [state_ptr (from the prefix), value]. Move the value
+     // into the GPR local and drop the state_ptr the prefix pushed — so the 129
+     // EmitStateStoreU32Prefix call sites need no change.
++    if (s_wasm_fragment_relocs && !t_region_dead_gprs[gpr_index])
++    {
++      body.push_back(0x22);  // local.tee
++      EmitU32Leb(body, WASM_GPR_LOCAL_BASE + gpr_index);
++      body.insert(body.end(), {0x36, 0x02});  // i32.store
++      EmitU32Leb(body, offset);
++      s_gpr_rc.dirty[gpr_index] = false;
++      return;
++    }
+     EmitLocalSet(body, WASM_GPR_LOCAL_BASE + gpr_index);
+     body.push_back(0x1a);  // drop (the now-unused state_ptr)
+     s_gpr_rc.dirty[gpr_index] = true;
+@@ -2891,13 +2989,11 @@ void EmitStateStoreU32Suffix(std::vector<u8>& body, u32 offset)
+ 
+ void EmitStateStoreF64Suffix(std::vector<u8>& body, u32 offset)
+ {
+-  u32 local;
+-  if (RegCacheFprLocal(offset, false, &local))
++  u32 fpr;
++  u8 lane;
++  if (RegCacheFprLane(offset, false, &fpr, &lane))
+   {
+-    // The stack holds [state_ptr, value], as for a cached GPR.
+-    EmitLocalSet(body, local);
+-    body.push_back(0x1a);  // drop
+-    s_fpr_rc.dirty[local - WASM_FPR_LOCAL_BASE] = true;
++    EmitFprCacheSetLane(body, fpr, lane);
+     return;
+   }
+   ++s_wasm_emit_state_store_f64_count;
+@@ -2908,13 +3004,12 @@ void EmitStateStoreF64Suffix(std::vector<u8>& body, u32 offset)
+ 
+ void EmitStateStoreI64Suffix(std::vector<u8>& body, u32 offset)
+ {
+-  u32 local;
+-  if (RegCacheFprLocal(offset, false, &local))
++  u32 fpr;
++  u8 lane;
++  if (RegCacheFprLane(offset, false, &fpr, &lane))
+   {
+     body.push_back(0xbf);  // f64.reinterpret_i64
+-    EmitLocalSet(body, local);
+-    body.push_back(0x1a);  // drop
+-    s_fpr_rc.dirty[local - WASM_FPR_LOCAL_BASE] = true;
++    EmitFprCacheSetLane(body, fpr, lane);
+     return;
+   }
+   ++s_wasm_emit_state_store_i64_count;
+@@ -2926,13 +3021,11 @@ void EmitStateStoreI64Suffix(std::vector<u8>& body, u32 offset)
+ // [] -> [v128]: an FPR's pair, with ps0 in lane 0.
+ void EmitStateLoadV128(std::vector<u8>& body, u32 offset)
+ {
+-  u32 local;
+-  if (RegCacheFprLocal(offset, true, &local))
++  u32 fpr;
++  u8 lane;
++  if (RegCacheFprLane(offset, true, &fpr, &lane))
+   {
+-    EmitLocalGet(body, local);
+-    body.insert(body.end(), {0xfd, 0x14});  // f64x2.splat
+-    EmitLocalGet(body, local + 1);
+-    body.insert(body.end(), {0xfd, 0x22, 0x01});  // f64x2.replace_lane 1
++    EmitLocalGet(body, WASM_FPR_LOCAL_BASE + fpr);
+     return;
+   }
+   EmitLocalGet(body, 0);
+@@ -2943,18 +3036,21 @@ void EmitStateLoadV128(std::vector<u8>& body, u32 offset)
+ // [state_ptr, v128] -> [].
+ void EmitStateStoreV128Suffix(std::vector<u8>& body, u32 offset)
+ {
+-  u32 local;
+-  if (RegCacheFprLocal(offset, true, &local))
++  u32 fpr;
++  u8 lane;
++  if (RegCacheFprLane(offset, true, &fpr, &lane))
+   {
+-    EmitLocalSet(body, WASM_FPR_V128_LOCAL);
+-    body.push_back(0x1a);  // drop
+-    for (u8 lane = 0; lane < 2; ++lane)
++    if (s_wasm_fragment_relocs)
+     {
+-      EmitLocalGet(body, WASM_FPR_V128_LOCAL);
+-      body.insert(body.end(), {0xfd, 0x21, lane});  // f64x2.extract_lane
+-      EmitLocalSet(body, local + lane);
+-      s_fpr_rc.dirty[local - WASM_FPR_LOCAL_BASE + lane] = true;
++      body.push_back(0x22);  // local.tee
++      EmitU32Leb(body, WASM_FPR_LOCAL_BASE + fpr);
++      body.insert(body.end(), {0xfd, 0x0b, 0x03});  // v128.store
++      EmitU32Leb(body, offset);
++      return;
+     }
++    EmitLocalSet(body, WASM_FPR_LOCAL_BASE + fpr);
++    body.push_back(0x1a);  // drop
++    s_fpr_rc.dirty[fpr] = true;
+     return;
+   }
+   body.insert(body.end(), {0xfd, 0x0b, 0x03});  // v128.store, align 8
+@@ -3133,6 +3229,14 @@ void EmitSplatConst64(std::vector<u8>& body, u64 bits)
+ void EmitFusedCrBit(std::vector<u8>& body, const WasmStateLayout& layout, const FusedCr& c,
+                     u32 bit)
+ {
++  if (c.is_float)
++  {
++    EmitStateLoadF64(body, PsOffset(layout, c.ra, 0));
++    EmitStateLoadF64(body, PsOffset(layout, c.rb, 0));
++    constexpr std::array<u8, 3> TESTS = {0x63, 0x64, 0x61};  // f64.lt, f64.gt, f64.eq
++    body.push_back(TESTS[bit & 3]);
++    return;
++  }
+   EmitStateLoadU32(body, GprOffset(layout, c.ra));
+   if (c.rb_is_reg)
+     EmitStateLoadU32(body, GprOffset(layout, c.rb));
+@@ -3153,22 +3257,12 @@ void EmitFusedCrBit(std::vector<u8>& body, const WasmStateLayout& layout, const
+ }
+ 
+ // The i64 on the stack (a difference or a sign-extended result) as a CR
+-// field: bit 59 (SO) cleared and, when it is 0, bit 63 set, as the
+-// interpreter's Helper_UpdateCR0 and PPCToInternal do: an EQ field is never
+-// 0, so code that reads GT as "bit 63 clear" (EmitCrFieldToPpcBits) stays
+-// right. Uses i64 local 4. Then the store.
++// field, bit 59 (SO) cleared, and its store. An EQ field may be 0 here, which
++// ConditionRegister::GetField reads as GT clear, like the emitters below.
+ void EmitLazyCrFieldTail(std::vector<u8>& body, const WasmStateLayout& layout, u32 field)
+ {
+   EmitI64Const(body, ~(u64{1} << 59));
+   body.push_back(0x83);  // i64.and
+-  body.push_back(0x22);  // local.tee 4
+-  EmitU32Leb(body, 4);
+-  EmitLocalGet(body, 4);
+-  body.push_back(0x50);  // i64.eqz
+-  body.push_back(0xad);  // i64.extend_i32_u
+-  EmitI64Const(body, 63);
+-  body.push_back(0x86);  // i64.shl
+-  body.push_back(0x84);  // i64.or
+   body.push_back(0x37);  // i64.store
+   body.push_back(0x03);
+   EmitU32Leb(body, CrFieldOffset(layout, field));
+@@ -3372,6 +3466,12 @@ void EmitCrFieldToPpcBits(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitI32Const(body, 0x80000000);
+   body.push_back(0x71);
+   body.push_back(0x45);
++  EmitStateLoadU32(body, field_offset + sizeof(u32));
++  EmitStateLoadU32(body, field_offset);
++  body.push_back(0x72);  // i32.or
++  EmitI32Const(body, 0);
++  body.push_back(0x47);  // i32.ne
++  body.push_back(0x71);  // i32.and
+   EmitI32Const(body, PowerPC::CR_GT_BIT);
+   body.push_back(0x74);
+   body.push_back(0x72);
+@@ -3934,6 +4034,64 @@ WasmMem2 CurrentWasmMem2()
+               WASM_MEM2_VIEW_OFFSET};
+ }
+ 
++// RAM and MEM2 sit in one block (Memmap.cpp), so an address of their cached views plus
++// 0x80000000 is its offset in the block, and only the bits of this mask tell it is one. The
++// gaps it lets through are unused memory of the block. 0 when the block is laid out otherwise.
++constexpr u32 WASM_CACHED_VIEW = 0x80000000;
++constexpr u32 WASM_RAM_VIEW_MASK = 0xec000000;
++u32 RamViewMask(const WasmStateLayout& layout)
++{
++  auto& system = Core::System::GetInstance();
++  auto& memory = system.GetMemory();
++  if (!memory.HasStaticViews() || layout.ram_size_real != Memory::MEM1_SIZE_RETAIL ||
++      layout.ram_base != static_cast<u32>(reinterpret_cast<std::uintptr_t>(memory.GetRAM())))
++  {
++    return 0;
++  }
++  if (!system.IsWii())
++    return WASM_RAM_VIEW_MASK;
++  const WasmMem2 mem2 = CurrentWasmMem2();
++  return mem2.delta == 0 && mem2.size_real == Memory::MEM2_SIZE_RETAIL ? WASM_RAM_VIEW_MASK : 0;
++}
++
++// [] -> [i32]: offset in the block of the address in local 1.
++void EmitRamViewOffset(std::vector<u8>& body)
++{
++  EmitLocalGet(body, 1);
++  EmitI32Const(body, WASM_CACHED_VIEW);
++  body.push_back(0x6a);  // i32.add
++}
++
++// [i32 offset] -> [i32]: 1 when it is in RAM or MEM2 and the bits of `aligned` are clear.
++void EmitRamViewTest(std::vector<u8>& body, u32 mask, u32 aligned = 0)
++{
++  EmitI32Const(body, mask | aligned);
++  body.push_back(0x71);  // i32.and
++  body.push_back(0x45);  // i32.eqz
++}
++
++// Alignment and offset of an access at EmitRamAddress's address plus `byte_offset`.
++void EmitRamMemarg(std::vector<u8>& body, const WasmStateLayout& layout, u32 byte_offset)
++{
++  body.push_back(0x00);
++  const u32 offset = layout.ram_base + byte_offset;
++  if (RamViewMask(layout) == 0)
++  {
++    EmitU32Leb(body, byte_offset);
++    return;
++  }
++  if (!s_wasm_fragment_relocs)
++  {
++    EmitU32Leb(body, offset);
++    return;
++  }
++  s_wasm_fragment_relocs->relocs.push_back(
++      {body.size(), WASM_HEAP_SITE_NAMES[WASM_HEAP_RAM_OFFSET]});
++  for (int i = 0; i < 4; ++i)
++    body.push_back(static_cast<u8>(((offset >> (7 * i)) & 0x7f) | 0x80));
++  body.push_back(static_cast<u8>(offset >> 28));
++}
++
+ void EmitMem1ViewOffset(std::vector<u8>& body);
+ 
+ // [i32 in MEM1] -> [i32 in MEM1 or MEM2] for the address in local 1.
+@@ -3982,6 +4140,12 @@ void EmitMem1ViewOffset(std::vector<u8>& body)
+ 
+ void EmitIsMem1Address(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
++  if (const u32 mask = RamViewMask(layout))
++  {
++    EmitRamViewOffset(body);
++    EmitRamViewTest(body, mask);
++    return;
++  }
+   EmitLocalGet(body, 1);
+   EmitMem1ViewOffset(body);
+   EmitI32Const(body, layout.ram_size_real - sizeof(u32));
+@@ -3991,6 +4155,12 @@ void EmitIsMem1Address(std::vector<u8>& body, const WasmStateLayout& layout)
+ 
+ void EmitIsMem1AddressForSize(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes)
+ {
++  if (const u32 mask = RamViewMask(layout))
++  {
++    EmitRamViewOffset(body);
++    EmitRamViewTest(body, mask);
++    return;
++  }
+   EmitLocalGet(body, 1);
+   EmitMem1ViewOffset(body);
+   EmitI32Const(body, layout.ram_size_real - bytes);
+@@ -4009,14 +4179,6 @@ void EmitIsL1CacheAddressForSize(std::vector<u8>& body, const WasmStateLayout& l
+   body.push_back(0x71);
+ }
+ 
+-void EmitIsMem1LineAddress(std::vector<u8>& body, const WasmStateLayout& layout)
+-{
+-  EmitLocalGet(body, 1);
+-  EmitMem1ViewOffset(body);
+-  EmitI32Const(body, layout.ram_size_real - 32);
+-  body.push_back(0x4d);
+-}
+-
+ void EmitIsOutsideLowDcbzHackRange(std::vector<u8>& body)
+ {
+   EmitLocalGet(body, 1);
+@@ -4035,8 +4197,14 @@ void EmitRamOffset(std::vector<u8>& body)
+   body.push_back(0x71);
+ }
+ 
++// The access itself takes EmitRamMemarg.
+ void EmitRamAddress(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
++  if (RamViewMask(layout) != 0)
++  {
++    EmitRamViewOffset(body);
++    return;
++  }
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitRamOffset(body);
+   body.push_back(0x6a);
+@@ -4114,8 +4282,7 @@ void EmitLoadU32BigEndianFromRamAddress(std::vector<u8>& body, const WasmStateLa
+ {
+   EmitRamAddress(body, layout);
+   body.push_back(0x28);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   EmitLocalSet(body, 2);
+   EmitBswap32FromLocal(body, 2);
+ }
+@@ -4125,8 +4292,7 @@ void EmitLoadU32BigEndianFromRamAddressOffset(std::vector<u8>& body,
+ {
+   EmitRamAddress(body, layout);
+   body.push_back(0x28);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, byte_offset);
++  EmitRamMemarg(body, layout, byte_offset);
+   EmitLocalSet(body, 2);
+   EmitBswap32FromLocal(body, 2);
+ }
+@@ -4146,8 +4312,7 @@ void EmitLoadU16BigEndianFromRamAddress(std::vector<u8>& body, const WasmStateLa
+ {
+   EmitRamAddress(body, layout);
+   body.push_back(0x2f);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   EmitLocalSet(body, 2);
+   EmitBswap16FromLocal(body, 2);
+ }
+@@ -4157,8 +4322,7 @@ void EmitLoadU16BigEndianFromRamAddressOffset(std::vector<u8>& body,
+ {
+   EmitRamAddress(body, layout);
+   body.push_back(0x2f);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, byte_offset);
++  EmitRamMemarg(body, layout, byte_offset);
+   EmitLocalSet(body, 2);
+   EmitBswap16FromLocal(body, 2);
+ }
+@@ -4170,8 +4334,7 @@ void EmitStoreU32BigEndianToRamAddress(std::vector<u8>& body, const WasmStateLay
+   EmitRamAddress(body, layout);
+   EmitLocalGet(body, 3);
+   body.push_back(0x36);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+ }
+ 
+ void EmitStoreU32BigEndianToRamAddressOffset(std::vector<u8>& body,
+@@ -4182,8 +4345,7 @@ void EmitStoreU32BigEndianToRamAddressOffset(std::vector<u8>& body,
+   EmitRamAddress(body, layout);
+   EmitLocalGet(body, 3);
+   body.push_back(0x36);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, byte_offset);
++  EmitRamMemarg(body, layout, byte_offset);
+ }
+ 
+ void EmitStoreU32BigEndianToL1AddressOffset(std::vector<u8>& body,
+@@ -4198,30 +4360,45 @@ void EmitStoreU32BigEndianToL1AddressOffset(std::vector<u8>& body,
+   EmitU32Leb(body, byte_offset);
+ }
+ 
++constexpr u32 WASM_PIPE_PTR_LOCAL = 7;
++
++// The pipe's pointer, in WASM_PIPE_PTR_LOCAL and in the state, past the `bytes` just stored.
++void EmitAdvanceGatherPipe(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes)
++{
++  EmitStateStoreU32Prefix(body);
++  EmitLocalGet(body, WASM_PIPE_PTR_LOCAL);
++  EmitI32Const(body, bytes);
++  body.push_back(0x6a);
++  body.push_back(0x22);  // local.tee
++  EmitU32Leb(body, WASM_PIPE_PTR_LOCAL);
++  EmitStateStoreU32Suffix(body, layout.gather_pipe_ptr_offset);
++}
++
++// [] -> [i32]: 1 when the pipe holds `bytes` or more.
++void EmitGatherPipeHolds(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes)
++{
++  EmitLocalGet(body, WASM_PIPE_PTR_LOCAL);
++  EmitStateLoadU32(body, layout.gather_pipe_base_ptr_offset);
++  EmitI32Const(body, bytes);
++  body.push_back(0x6a);
++  body.push_back(0x4f);  // i32.ge_u
++}
++
+ void EmitStoreU32BigEndianToGatherPipe(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitBswap32FromLocal(body, 2);
+-  EmitLocalSet(body, 3);
+   EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
+-  EmitLocalGet(body, 3);
++  EmitLocalSet(body, WASM_PIPE_PTR_LOCAL);
++  EmitLocalGet(body, WASM_PIPE_PTR_LOCAL);
++  EmitBswap32FromLocal(body, 2);
+   body.push_back(0x36);
+   body.push_back(0x00);
+   EmitU32Leb(body, 0);
+-
+-  EmitStateStoreU32Prefix(body);
+-  EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
+-  EmitI32Const(body, sizeof(u32));
+-  body.push_back(0x6a);
+-  EmitStateStoreU32Suffix(body, layout.gather_pipe_ptr_offset);
++  EmitAdvanceGatherPipe(body, layout, sizeof(u32));
+ }
+ 
+ void EmitFastCheckGatherPipeIfFull(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
+-  EmitStateLoadU32(body, layout.gather_pipe_base_ptr_offset);
+-  body.push_back(0x6b);
+-  EmitI32Const(body, WASM_GATHER_PIPE_FLUSH_THRESHOLD);
+-  body.push_back(0x4f);
++  EmitGatherPipeHolds(body, layout, WASM_GATHER_PIPE_FLUSH_THRESHOLD);
+   HintNextIf(body, false);  // the gather pipe rarely fills
+   body.push_back(0x04);
+   body.push_back(0x40);
+@@ -4239,8 +4416,7 @@ void EmitStoreU16BigEndianToRamAddress(std::vector<u8>& body, const WasmStateLay
+   EmitRamAddress(body, layout);
+   EmitLocalGet(body, 3);
+   body.push_back(0x3b);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+ }
+ 
+ void EmitStoreU8ToL1AddressOffset(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -4253,95 +4429,103 @@ void EmitStoreU8ToL1AddressOffset(std::vector<u8>& body, const WasmStateLayout&
+   EmitU32Leb(body, byte_offset);
+ }
+ 
+-void EmitStoreZeroU32ToRamAddress(std::vector<u8>& body, const WasmStateLayout& layout,
+-                                  u32 byte_offset)
++// [] -> [i32]: 1 when the address in local 1 is in RAM; its offset stays in local 3.
++void EmitIsRamKeepingOffset(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes)
+ {
+-  EmitRamAddress(body, layout);
+-  EmitI32Const(body, 0);
+-  body.push_back(0x36);
+-  body.push_back(0x02);
+-  EmitU32Leb(body, byte_offset);
++  const u32 mask = RamViewMask(layout);
++  if (mask != 0)
++  {
++    EmitRamViewOffset(body);
++  }
++  else
++  {
++    EmitLocalGet(body, 1);
++    EmitMem1ViewOffset(body);
++  }
++  body.push_back(0x22);  // local.tee
++  EmitU32Leb(body, 3);
++  if (mask != 0)
++  {
++    EmitRamViewTest(body, mask);
++    return;
++  }
++  EmitI32Const(body, layout.ram_size_real - bytes);
++  body.push_back(0x4d);
++  EmitOrMem2Range(body, bytes);
+ }
+ 
+-void EmitReadU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
++// The address for EmitRamMemarg, from the offset in local 3.
++void EmitRamAddressFromOffset(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitLocalGet(body, 1);
+-  EmitMem1ViewOffset(body);
+-  body.push_back(0x22);
+-  EmitU32Leb(body, 3);
+-  EmitI32Const(body, layout.ram_size_real - sizeof(u32));
+-  body.push_back(0x4d);
+-  EmitOrMem2Range(body, sizeof(u32));
+-  HintNextIf(body, true);  // fast path in RAM
+-  body.push_back(0x04);
+-  body.push_back(0x7f);
++  if (RamViewMask(layout) != 0)
++  {
++    EmitLocalGet(body, 3);
++    return;
++  }
+   EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+   EmitLocalGet(body, 3);
+   body.push_back(0x6a);
+   EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
++}
++
++void EmitReadU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
++{
++  EmitIsRamKeepingOffset(body, layout, sizeof(u32));
++  HintNextIf(body, true);  // fast path in RAM
++  body.push_back(0x04);
++  body.push_back(0x7f);
++  EmitRamAddressFromOffset(body, layout);
+   body.push_back(0x28);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   EmitLocalSet(body, 2);
+   EmitBswap32FromLocal(body, 2);
+   body.push_back(0x05);
+-  EmitLocalGet(body, 0);
+-  EmitLocalGet(body, 1);
+-  EmitCallImport(body, 0);
++  if (!EmitMemorySideExit(body))
++  {
++    EmitLocalGet(body, 0);
++    EmitLocalGet(body, 1);
++    EmitCallImport(body, 0);
++  }
+   body.push_back(0x0b);
+ }
+ 
+ void EmitReadU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitLocalGet(body, 1);
+-  EmitMem1ViewOffset(body);
+-  body.push_back(0x22);
+-  EmitU32Leb(body, 3);
+-  EmitI32Const(body, layout.ram_size_real - sizeof(u8));
+-  body.push_back(0x4d);
+-  EmitOrMem2Range(body, sizeof(u8));
++  EmitIsRamKeepingOffset(body, layout, sizeof(u8));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x7f);
+-  EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+-  EmitLocalGet(body, 3);
+-  body.push_back(0x6a);
+-  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
++  EmitRamAddressFromOffset(body, layout);
+   body.push_back(0x2d);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   body.push_back(0x05);
+-  EmitLocalGet(body, 0);
+-  EmitLocalGet(body, 1);
+-  EmitCallImport(body, 2);
++  if (!EmitMemorySideExit(body))
++  {
++    EmitLocalGet(body, 0);
++    EmitLocalGet(body, 1);
++    EmitCallImport(body, 2);
++  }
+   body.push_back(0x0b);
+ }
+ 
+ void EmitReadU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitLocalGet(body, 1);
+-  EmitMem1ViewOffset(body);
+-  body.push_back(0x22);
+-  EmitU32Leb(body, 3);
+-  EmitI32Const(body, layout.ram_size_real - sizeof(u16));
+-  body.push_back(0x4d);
+-  EmitOrMem2Range(body, sizeof(u16));
++  EmitIsRamKeepingOffset(body, layout, sizeof(u16));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x7f);
+-  EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+-  EmitLocalGet(body, 3);
+-  body.push_back(0x6a);
+-  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
++  EmitRamAddressFromOffset(body, layout);
+   body.push_back(0x2f);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   EmitLocalSet(body, 2);
+   EmitBswap16FromLocal(body, 2);
+   body.push_back(0x05);
+-  EmitLocalGet(body, 0);
+-  EmitLocalGet(body, 1);
+-  EmitCallImport(body, 4);
++  if (!EmitMemorySideExit(body))
++  {
++    EmitLocalGet(body, 0);
++    EmitLocalGet(body, 1);
++    EmitCallImport(body, 4);
++  }
+   body.push_back(0x0b);
+ }
+ 
+@@ -4365,6 +4549,8 @@ void EmitReadS16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+ void EmitWriteOutsideRam(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes,
+                          u32 import_index)
+ {
++  if (EmitMemorySideExit(body))
++    return;
+   if (s_wasm_fragment_relocs)
+   {
+     EmitLocalGet(body, 1);
+@@ -4381,6 +4567,8 @@ void EmitWriteOutsideRam(std::vector<u8>& body, const WasmStateLayout& layout, u
+     HintNextIf(body, true);  // most stores outside RAM go to the pipe
+     body.insert(body.end(), {0x04, 0x40});  // if
+     EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
++    body.push_back(0x22);  // local.tee
++    EmitU32Leb(body, WASM_PIPE_PTR_LOCAL);
+     if (bytes == 4)
+       EmitBswap32FromLocal(body, 2);
+     else if (bytes == 2)
+@@ -4390,16 +4578,8 @@ void EmitWriteOutsideRam(std::vector<u8>& body, const WasmStateLayout& layout, u
+     body.push_back(bytes == 4 ? 0x36 : bytes == 2 ? 0x3b : 0x3a);  // i32.store, store16, store8
+     body.push_back(0x00);  // align 1
+     EmitU32Leb(body, 0);
+-    EmitStateStoreU32Prefix(body);
+-    EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
+-    EmitI32Const(body, bytes);
+-    body.push_back(0x6a);  // i32.add
+-    EmitStateStoreU32Suffix(body, layout.gather_pipe_ptr_offset);
+-    EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
+-    EmitStateLoadU32(body, layout.gather_pipe_base_ptr_offset);
+-    body.push_back(0x6b);  // i32.sub
+-    EmitI32Const(body, GPFifo::GATHER_PIPE_SIZE);
+-    body.push_back(0x4f);  // i32.ge_u
++    EmitAdvanceGatherPipe(body, layout, bytes);
++    EmitGatherPipeHolds(body, layout, GPFifo::GATHER_PIPE_SIZE);
+     HintNextIf(body, false);  // a burst every 32 bytes
+     body.insert(body.end(), {0x04, 0x40});  // if
+     EmitLocalGet(body, 0);
+@@ -4419,26 +4599,16 @@ void EmitWriteOutsideRam(std::vector<u8>& body, const WasmStateLayout& layout, u
+ 
+ void EmitWriteU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitLocalGet(body, 1);
+-  EmitMem1ViewOffset(body);
+-  body.push_back(0x22);
+-  EmitU32Leb(body, 3);
+-  EmitI32Const(body, layout.ram_size_real - sizeof(u32));
+-  body.push_back(0x4d);
+-  EmitOrMem2Range(body, sizeof(u32));
++  EmitIsRamKeepingOffset(body, layout, sizeof(u32));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitBswap32FromLocal(body, 2);
+   EmitLocalSet(body, 2);
+-  EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+-  EmitLocalGet(body, 3);
+-  body.push_back(0x6a);
+-  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
++  EmitRamAddressFromOffset(body, layout);
+   EmitLocalGet(body, 2);
+   body.push_back(0x36);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   body.push_back(0x05);
+   EmitWriteOutsideRam(body, layout, 4, 1);
+   body.push_back(0x0b);
+@@ -4446,24 +4616,14 @@ void EmitWriteU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
+ 
+ void EmitWriteU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitLocalGet(body, 1);
+-  EmitMem1ViewOffset(body);
+-  body.push_back(0x22);
+-  EmitU32Leb(body, 3);
+-  EmitI32Const(body, layout.ram_size_real - sizeof(u8));
+-  body.push_back(0x4d);
+-  EmitOrMem2Range(body, sizeof(u8));
++  EmitIsRamKeepingOffset(body, layout, sizeof(u8));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x40);
+-  EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+-  EmitLocalGet(body, 3);
+-  body.push_back(0x6a);
+-  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
++  EmitRamAddressFromOffset(body, layout);
+   EmitLocalGet(body, 2);
+   body.push_back(0x3a);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   body.push_back(0x05);
+   EmitWriteOutsideRam(body, layout, 1, 3);
+   body.push_back(0x0b);
+@@ -4471,26 +4631,16 @@ void EmitWriteU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+ 
+ void EmitWriteU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+ {
+-  EmitLocalGet(body, 1);
+-  EmitMem1ViewOffset(body);
+-  body.push_back(0x22);
+-  EmitU32Leb(body, 3);
+-  EmitI32Const(body, layout.ram_size_real - sizeof(u16));
+-  body.push_back(0x4d);
+-  EmitOrMem2Range(body, sizeof(u16));
++  EmitIsRamKeepingOffset(body, layout, sizeof(u16));
+   HintNextIf(body, true);  // fast path in RAM
+   body.push_back(0x04);
+   body.push_back(0x40);
+   EmitBswap16FromLocal(body, 2);
+   EmitLocalSet(body, 2);
+-  EmitHeapBase(body, layout.ram_base, WASM_HEAP_RAM);
+-  EmitLocalGet(body, 3);
+-  body.push_back(0x6a);
+-  EmitMem2Rebase(body, [&] { EmitLocalGet(body, 3); });
++  EmitRamAddressFromOffset(body, layout);
+   EmitLocalGet(body, 2);
+   body.push_back(0x3b);
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
++  EmitRamMemarg(body, layout, 0);
+   body.push_back(0x05);
+   EmitWriteOutsideRam(body, layout, 2, 5);
+   body.push_back(0x0b);
+@@ -4626,7 +4776,7 @@ u32 WasmFpScratchLocal(u32 n)
+ // of a fragment's frame (59..62 in a fragment, where the frame's are 56..58).
+ u32 WasmV128ScratchLocal(u32 n)
+ {
+-  return WasmFpScratchLocal(16) + 3 + n;
++  return n < 4 ? WasmFpScratchLocal(16) + 3 + n : WASM_V128_SCRATCH_LOCAL_MORE + n - 4;
+ }
+ static_assert(WASM_FP_SCRATCH_LOCAL_BASE + 16 == WASM_FRAME_PC_LOCAL,
+               "the frame's i32 locals follow the sixteen f64 scratch locals");
+@@ -5304,6 +5454,468 @@ void EmitExactMulAddSub(std::vector<u8>& body, const WasmStateLayout& layout,
+   op(0x0b);
+ }
+ 
++constexpr u32 SIMD_BITMASK_I32 = 0xa4, SIMD_EXTRACT_I32 = 0x1b;
++constexpr u32 SIMD_LOAD = 0x00, SIMD_SHUFFLE = 0x0d, SIMD_SPLAT_F64 = 0x14, SIMD_EXTRACT_F64 = 0x21,
++              SIMD_REPLACE_F64 = 0x22, SIMD_GT_I32 = 0x3b, SIMD_EQ_F64 = 0x47, SIMD_NE_F64 = 0x48,
++              SIMD_LT_F64 = 0x49, SIMD_GE_F64 = 0x4c, SIMD_AND = 0x4e, SIMD_ANDNOT = 0x4f,
++              SIMD_OR = 0x50, SIMD_ANY_TRUE = 0x53, SIMD_DEMOTE = 0x5e, SIMD_PROMOTE = 0x5f,
++              SIMD_ADD_I32 = 0xae, SIMD_ADD_I64 = 0xce, SIMD_ABS_F64 = 0xec, SIMD_NEG_F64 = 0xed,
++              SIMD_ADD_F64 = 0xf0, SIMD_SUB_F64 = 0xf1, SIMD_MUL_F64 = 0xf2,
++              SIMD_RELAXED_MADD_F64 = 0x107;
++
++void EmitSimd(std::vector<u8>& body, u32 code)
++{
++  body.push_back(0xfd);
++  EmitU32Leb(body, code);
++}
++
++// [] -> [v128]. Loading a constant is shorter than building it in a register.
++void EmitJitConstant(std::vector<u8>& body, const WasmStateLayout& layout,
++                     PowerPC::JitConstant which)
++{
++  EmitLocalGet(body, 0);
++  EmitSimd(body, SIMD_LOAD);
++  body.push_back(0x04);  // align 16
++  EmitU32Leb(body, layout.jit_constants_offset + 16 * static_cast<u32>(which));
++}
++
++// [v128] -> [v128]: the bytes a constant of 0..15 picks.
++void EmitSwizzle(std::vector<u8>& body, const WasmStateLayout& layout, PowerPC::JitConstant bytes)
++{
++  EmitJitConstant(body, layout, bytes);
++  // Relaxed, one instruction less, where relaxed SIMD is known to be there.
++  EmitSimd(body, s_fused_madd.load(std::memory_order_relaxed) ? 0x100 : 0x0e);
++}
++
++// The arm of an FP op for the values its fast way does not take.
++void EmitRareFp(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount)
++{
++  if (!EmitSideExit(body))
++    EmitFpCall(body, op, downcount);
++}
++
++// Emits an FP op as
++//   block $done  block $helper  <fast>  br $done  end  <helper>  end
++// `fast` leaves to the helper with a br to $helper, label 0 at its outermost level.
++template <typename Fast>
++void EmitFpFastOrHelper(std::vector<u8>& body, const WasmStateLayout& layout,
++                        const PPCAnalyst::CodeOp& op, u32 downcount, Fast fast)
++{
++  body.insert(body.end(), {0x02, 0x40, 0x02, 0x40});
++  if (!t_region_guards)
++  {
++    EmitFpFastPathMsrCondition(body, layout);
++    body.insert(body.end(), {0x45, 0x0d, 0x00});  // i32.eqz; br_if $helper
++  }
++  fast();
++  body.insert(body.end(), {0x0c, 0x01, 0x0b});  // br $done; end
++  EmitRareFp(body, op, downcount);
++  body.push_back(0x0b);
++}
++
++// Force25Bit on the lanes of v128 local `c` (only ps0 matters with `scalar`). A single
++// already has fewer bits, so the rounding stays out of the way. $helper is label 0.
++void EmitForce25BitLanes(std::vector<u8>& body, const WasmStateLayout& layout, u32 c, bool scalar)
++{
++  using enum PowerPC::JitConstant;
++  EmitLocalGet(body, c);
++  if (scalar)
++  {
++    EmitSimd(body, SIMD_EXTRACT_I32);
++    body.push_back(0x00);
++    EmitI32Const(body, 0x0fffffff);
++    body.push_back(0x71);  // i32.and
++  }
++  else
++  {
++    EmitJitConstant(body, layout, FrcLowBits);
++    EmitSimd(body, SIMD_AND);
++    EmitSimd(body, SIMD_ANY_TRUE);
++  }
++  HintNextIf(body, false);  // a double in frC
++  body.insert(body.end(), {0x04, 0x40});
++  // A denormal rounds at another bit.
++  EmitLocalGet(body, c);
++  EmitSimd(body, SIMD_ABS_F64);
++  EmitSplatConst64(body, std::bit_cast<u64>(0x1p-1022));
++  EmitSimd(body, SIMD_LT_F64);
++  if (scalar)
++  {
++    EmitJitConstant(body, layout, FrcLowBitsPs0);
++  }
++  else
++  {
++    EmitLocalGet(body, c);
++    EmitSplatConst64(body, 0);
++    EmitSimd(body, SIMD_NE_F64);
++  }
++  EmitSimd(body, SIMD_AND);
++  EmitSimd(body, SIMD_ANY_TRUE);
++  body.insert(body.end(), {0x0d, 0x01});  // br_if $helper
++  EmitLocalGet(body, c);
++  EmitSplatConst64(body, 0xfffffffff8000000ull);
++  EmitSimd(body, SIMD_AND);
++  EmitLocalGet(body, c);
++  EmitSplatConst64(body, 0x8000000ull);
++  EmitSimd(body, SIMD_AND);
++  EmitSimd(body, SIMD_ADD_I64);
++  EmitLocalSet(body, c);
++  body.push_back(0x0b);
++}
++
++// The operands of a * c + b, in v128 locals.
++struct MaddLocals
++{
++  u32 a, c, b;
++};
++
++void EmitMadd(std::vector<u8>& body, u32 a, u32 c, u32 b)
++{
++  EmitLocalGet(body, a);
++  EmitLocalGet(body, c);
++  EmitLocalGet(body, b);
++  EmitSimd(body, SIMD_RELAXED_MADD_F64);
++}
++
++// [] -> [v128]: the lanes of `r` = a * c + b that are an exact zero. A product that
++// underflowed may give the other zero here than in the interpreter.
++void EmitExactZeroLanes(std::vector<u8>& body, u32 r, const MaddLocals& m)
++{
++  const auto is_zero = [&](u32 local) {
++    EmitLocalGet(body, local);
++    EmitSplatConst64(body, 0);
++    EmitSimd(body, SIMD_EQ_F64);
++  };
++  is_zero(m.a);
++  is_zero(m.c);
++  EmitSimd(body, SIMD_OR);
++  EmitLocalGet(body, m.a);
++  EmitLocalGet(body, m.c);
++  EmitSimd(body, SIMD_MUL_F64);
++  EmitSimd(body, SIMD_ABS_F64);
++  EmitSplatConst64(body, std::bit_cast<u64>(0x1p-900));
++  EmitSimd(body, SIMD_GE_F64);
++  EmitSimd(body, SIMD_OR);
++  is_zero(r);
++  EmitSimd(body, SIMD_AND);
++}
++
++// [] -> [v128]: the lanes where `r` = a * c + b has no error, found by the interpreter's 2Sum:
++// a' = b - r, b' = r + a', fma(a, c, a') + (b - b') == 0. Such a tie rounds to even as it is.
++void EmitExactTieLanes(std::vector<u8>& body, u32 r, const MaddLocals& m)
++{
++  const u32 ap = WasmV128ScratchLocal(5);
++  EmitLocalGet(body, m.b);
++  EmitLocalGet(body, r);
++  EmitSimd(body, SIMD_SUB_F64);
++  EmitLocalSet(body, ap);
++  EmitMadd(body, m.a, m.c, ap);
++  EmitLocalGet(body, m.b);
++  EmitLocalGet(body, r);
++  EmitLocalGet(body, ap);
++  EmitSimd(body, SIMD_ADD_F64);
++  EmitSimd(body, SIMD_SUB_F64);
++  EmitSimd(body, SIMD_ADD_F64);
++  EmitSplatConst64(body, 0);
++  EmitSimd(body, SIMD_EQ_F64);
++}
++
++// Leaves to $helper (label 0) unless every lane of v128 local `r`, a result before it is
++// rounded to single, is an exact zero or rounds to a normal single as in the interpreter.
++// With `madd` it is a fused a * c + b, which must not need NI_madd_msub's tie fix either.
++void EmitCheckSingleResult(std::vector<u8>& body, const WasmStateLayout& layout, u32 r,
++                           const MaddLocals* madd)
++{
++  using enum PowerPC::JitConstant;
++  const u32 bad = WasmV128ScratchLocal(4);
++  EmitLocalGet(body, r);
++  EmitJitConstant(body, layout, madd ? MaddResultBits : ResultBits);
++  EmitSimd(body, SIMD_AND);
++  EmitJitConstant(body, layout, ResultBias);
++  EmitSimd(body, SIMD_ADD_I32);
++  EmitJitConstant(body, layout, ResultLimit);
++  EmitSimd(body, SIMD_GT_I32);
++  body.push_back(0x22);  // local.tee
++  EmitU32Leb(body, bad);
++  EmitSimd(body, SIMD_BITMASK_I32);
++  HintNextIf(body, false);  // normal results
++  body.insert(body.end(), {0x04, 0x40});
++  EmitLocalGet(body, bad);
++  if (madd)
++  {
++    EmitExactZeroLanes(body, r, *madd);
++    EmitExactTieLanes(body, r, *madd);
++    EmitSplatConst64(body, 0xffffffffull);
++    EmitSimd(body, SIMD_AND);
++    EmitSimd(body, SIMD_OR);
++  }
++  else
++  {
++    EmitLocalGet(body, r);
++    EmitSplatConst64(body, 0);
++    EmitSimd(body, SIMD_EQ_F64);
++  }
++  EmitSimd(body, SIMD_ANDNOT);
++  EmitSimd(body, SIMD_ANY_TRUE);
++  body.insert(body.end(), {0x0d, 0x01, 0x0b});  // br_if $helper; end
++}
++
++// f64 local `r` to single in WASM_F32_LOCAL, leaving to $helper (label 0) unless it is zero or
++// gives a normal single as in the interpreter. With `madd`, `r` is ps0 of v128 local `r_pair`,
++// a fused a * c + b, which must not need NI_madd_msub's tie fix either.
++void EmitRoundScalarToSingle(std::vector<u8>& body, u32 r, u32 r_pair, const MaddLocals* madd)
++{
++  constexpr u32 OUT_OF_RANGE = 3;  // i32 local
++  body.insert(body.end(), {0x02, 0x40, 0x02, 0x40});  // block $ok  block $rare
++  EmitLocalGet(body, r);
++  body.push_back(0xb6);  // f32.demote_f64
++  body.push_back(0x22);  // local.tee
++  EmitU32Leb(body, WASM_F32_LOCAL);
++  body.push_back(0xbc);  // i32.reinterpret_f32
++  EmitI32Const(body, 1);
++  body.push_back(0x74);  // i32.shl: no sign
++  // Above the smallest normal single, which a smaller value may have rounded up to, and
++  // below infinity.
++  EmitI32Const(body, 0u - 0x01000001u);
++  body.push_back(0x6a);
++  EmitI32Const(body, 0xff000000u - 0x01000001u);
++  body.push_back(0x4f);  // i32.ge_u
++  body.push_back(0x22);
++  EmitU32Leb(body, OUT_OF_RANGE);
++  HintNextIf(body, false);  // normal results
++  body.insert(body.end(), {0x0d, 0x00});  // br_if $rare
++  if (madd)
++  {
++    // A tie: the bits below a single's are exactly a half.
++    EmitLocalGet(body, r);
++    body.insert(body.end(), {0xbd, 0xa7});  // i64.reinterpret_f64; i32.wrap_i64
++    EmitI32Const(body, 0x1fffffff);
++    body.push_back(0x71);
++    EmitI32Const(body, 0x10000000);
++    body.push_back(0x46);
++    HintNextIf(body, false);
++    body.insert(body.end(), {0x0d, 0x00});  // br_if $rare
++  }
++  body.insert(body.end(), {0x0c, 0x01, 0x0b});  // br $ok; end $rare
++  if (madd)
++  {
++    const auto lane0_clear = [&] {
++      EmitSimd(body, SIMD_EXTRACT_I32);
++      body.insert(body.end(), {0x00, 0x45});  // lane 0; i32.eqz
++    };
++    EmitExactZeroLanes(body, r_pair, *madd);
++    lane0_clear();
++    EmitExactTieLanes(body, r_pair, *madd);
++    lane0_clear();
++    EmitLocalGet(body, OUT_OF_RANGE);
++    body.insert(body.end(), {0x72, 0x71});  // i32.or; i32.and
++  }
++  else
++  {
++    EmitLocalGet(body, r);
++    EmitF64ConstBits(body, 0);
++    body.push_back(0x62);  // f64.ne
++  }
++  body.insert(body.end(), {0x0d, 0x01, 0x0b});  // br_if $helper; end $ok
++}
++
++// Leaves to $helper (label 0) unless f64 local `r` is zero or a normal double; with `madd`,
++// ps0 of a fused a * c + b.
++void EmitCheckDoubleResult(std::vector<u8>& body, u32 r, u32 r_pair, const MaddLocals* madd)
++{
++  // The exponent is neither 0 nor 0x7ff, on the high word without its sign.
++  EmitLocalGet(body, r);
++  body.push_back(0xbd);
++  EmitI64Const(body, 32);
++  body.insert(body.end(), {0x88, 0xa7});  // i64.shr_u; i32.wrap_i64
++  EmitI32Const(body, 1);
++  body.push_back(0x74);
++  EmitI32Const(body, 0xffe00000);  // - 0x00200000
++  body.push_back(0x6a);
++  EmitI32Const(body, 0xffc00000);
++  body.push_back(0x4f);  // i32.ge_u
++  HintNextIf(body, false);  // normal results
++  body.insert(body.end(), {0x04, 0x40});
++  if (madd)
++  {
++    EmitExactZeroLanes(body, r_pair, *madd);
++    EmitSimd(body, SIMD_EXTRACT_F64);
++    body.insert(body.end(), {0x00, 0xbd, 0x50});  // lane 0; i64.reinterpret_f64; i64.eqz
++  }
++  else
++  {
++    EmitLocalGet(body, r);
++    EmitF64ConstBits(body, 0);
++    body.push_back(0x62);  // f64.ne
++  }
++  body.insert(body.end(), {0x0d, 0x01, 0x0b});  // br_if $helper; end
++}
++
++// [v128] -> [v128]: ForceSingle on both lanes.
++void EmitRoundPairToSingle(std::vector<u8>& body)
++{
++  EmitSimd(body, SIMD_DEMOTE);
++  EmitSimd(body, SIMD_PROMOTE);
++}
++
++// frD = v128 local `pair`.
++void EmitStoreFprPair(std::vector<u8>& body, const WasmStateLayout& layout, u32 fd, u32 pair)
++{
++  EmitLocalGet(body, 0);
++  EmitLocalGet(body, pair);
++  EmitStateStoreV128Suffix(body, PsOffset(layout, fd, 0));
++}
++
++// Both lanes of frD = f64 local `value`.
++void EmitStoreFprBoth(std::vector<u8>& body, const WasmStateLayout& layout, u32 fd, u32 value)
++{
++  EmitLocalGet(body, 0);
++  EmitLocalGet(body, value);
++  EmitSimd(body, SIMD_SPLAT_F64);
++  EmitStateStoreV128Suffix(body, PsOffset(layout, fd, 0));
++}
++
++// [v128] -> [v128]: its lane `lane` in both.
++void EmitSplatLane(std::vector<u8>& body, u32 lane)
++{
++  const u32 v = WasmV128ScratchLocal(6);
++  body.push_back(0x22);  // local.tee
++  EmitU32Leb(body, v);
++  EmitLocalGet(body, v);
++  EmitSimd(body, SIMD_SHUFFLE);
++  for (int copy = 0; copy < 2; ++copy)
++    for (u32 i = 0; i < 8; ++i)
++      body.push_back(static_cast<u8>(lane * 8 + i));
++}
++
++// Add, subtract, multiply and the fused multiply-add family, single (both lanes with
++// `paired`) or double.
++void EmitFastFpArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
++                          const PPCAnalyst::CodeOp& op, u32 downcount, FpArithKind kind,
++                          bool negate, u32 c_lane, bool splat_c)
++{
++  const UGeckoInstruction inst = op.inst;
++  const bool paired = inst.OPCD == 4;
++  const bool single = inst.OPCD != 63;
++  const bool madd = kind == FpArithKind::MulAdd || kind == FpArithKind::MulSub;
++  const bool mul = kind == FpArithKind::Mul;
++  const u32 a = WasmV128ScratchLocal(0), c = WasmV128ScratchLocal(1);
++  const u32 b = WasmV128ScratchLocal(2), r = WasmV128ScratchLocal(3);
++  const u32 r0 = WasmFpScratchLocal(0), raw = WasmFpScratchLocal(2);
++  const MaddLocals operands{a, c, b};
++  const auto load = [&](u32 fpr, u32 local) {
++    EmitStateLoadV128(body, PsOffset(layout, fpr, 0));
++    EmitLocalSet(body, local);
++  };
++  const auto lane0 = [&](u32 local) {
++    EmitLocalGet(body, local);
++    EmitSimd(body, SIMD_EXTRACT_F64);
++    body.push_back(0x00);
++  };
++  EmitFpFastOrHelper(body, layout, op, downcount, [&] {
++    load(inst.FA, a);
++    if (madd || mul)
++    {
++      EmitStateLoadV128(body, PsOffset(layout, inst.FC, 0));
++      if (splat_c)
++        EmitSplatLane(body, c_lane);
++      EmitLocalSet(body, c);
++      if (single)
++        EmitForce25BitLanes(body, layout, c, !paired);
++    }
++    if (!mul)
++    {
++      EmitStateLoadV128(body, PsOffset(layout, inst.FB, 0));
++      if (kind == FpArithKind::MulSub)
++        EmitSimd(body, SIMD_NEG_F64);
++      EmitLocalSet(body, b);
++    }
++    if (madd)
++    {
++      EmitMadd(body, a, c, b);
++      EmitLocalSet(body, r);
++    }
++    else if (paired)
++    {
++      EmitLocalGet(body, a);
++      EmitLocalGet(body, mul ? c : b);
++      EmitSimd(body, mul                       ? SIMD_MUL_F64 :
++                     kind == FpArithKind::Add ? SIMD_ADD_F64 :
++                                                SIMD_SUB_F64);
++      EmitLocalSet(body, r);
++    }
++    else
++    {
++      // ps1 stays out of a scalar op: a denormal there would only slow it down.
++      lane0(a);
++      lane0(mul ? c : b);
++      body.push_back(mul ? 0xa2 : kind == FpArithKind::Add ? 0xa0 : 0xa1);
++      EmitLocalSet(body, r0);
++    }
++    if (madd && !paired)
++    {
++      lane0(r);
++      EmitLocalSet(body, r0);
++    }
++    const u32 clears_fi_fr = mul && !paired ? 0x00020000u | 0x00040000u : 0;
++    if (!single)
++    {
++      EmitCheckDoubleResult(body, r0, r, madd ? &operands : nullptr);
++      if (negate)
++      {
++        EmitLocalGet(body, r0);
++        body.push_back(0x9a);  // f64.neg
++        EmitLocalSet(body, r0);
++      }
++      EmitStateStoreU32Prefix(body);
++      EmitLocalGet(body, r0);
++      EmitStateStoreF64Suffix(body, PsOffset(layout, inst.FD, 0));
++      EmitSetFprfZeroOrNormal(body, layout, r0, clears_fi_fr, op.wantsFPRF);
++      return;
++    }
++    // fmadds alone sets FI from the rounding (FI = unrounded != result).
++    const bool fmadds_fi = inst.OPCD == 59 && inst.SUBOP5 == 29;
++    if (paired)
++    {
++      EmitCheckSingleResult(body, layout, r, madd ? &operands : nullptr);
++      EmitLocalGet(body, r);
++      EmitRoundPairToSingle(body);
++      if (negate)
++        EmitSimd(body, SIMD_NEG_F64);
++      EmitLocalSet(body, r);
++      EmitStoreFprPair(body, layout, inst.FD, r);
++      lane0(r);
++      EmitLocalSet(body, r0);
++    }
++    else
++    {
++      EmitRoundScalarToSingle(body, r0, r, madd ? &operands : nullptr);
++      EmitLocalGet(body, r0);
++      EmitLocalSet(body, raw);
++      EmitLocalGet(body, WASM_F32_LOCAL);
++      body.push_back(0xbb);  // f64.promote_f32
++      if (negate)
++        body.push_back(0x9a);  // f64.neg
++      EmitLocalSet(body, r0);
++      EmitStoreFprBoth(body, layout, inst.FD, r0);
++    }
++    EmitSetFprfZeroOrNormal(body, layout, r0, fmadds_fi ? 0x00020000u | 0x00040000u : clears_fi_fr,
++                            op.wantsFPRF);
++    if (fmadds_fi)
++    {
++      EmitStateStoreU32Prefix(body);
++      EmitStateLoadU32(body, layout.fpscr_offset);
++      EmitLocalGet(body, raw);
++      EmitLocalGet(body, r0);
++      body.push_back(0x62);  // f64.ne
++      EmitI32Const(body, 17);
++      body.push_back(0x74);
++      body.push_back(0x72);
++      EmitStateStoreU32Suffix(body, layout.fpscr_offset);
++    }
++  });
++}
++
+ // Computes one lane into f64 local `dst` (rounded to single when `single`,
+ // then negated when `negate`) and ANDs its fast-path condition into i32
+ // local 3. `unrounded`, when given, receives the value before rounding.
+@@ -5375,239 +5987,6 @@ void EmitStoreFprLaneFromLocal(std::vector<u8>& body, const WasmStateLayout& lay
+   EmitStateStoreF64Suffix(body, PsOffset(layout, fd, lane));
+ }
+ 
+-// Patch 0141: ps_madd/msub/nmadd/nmsub/madds0/madds1 with fused relaxed_madd
+-// (0129's mode), both lanes in f64x2 at once. Inside the MSR fast-path if:
+-// emits `if (every lane passes) { store both lanes, FPRF } else helper end`.
+-// A lane passes exactly where the scalar path (EmitFpArithLane with
+-// EmitExactMulAddSub's fused branch) computes it inline without its tie fix:
+-// a and frC zero or normal, then frC rounded to 25 bits (Force25Bit), then a
+-// zero operand with b finite or the 2^995 / 2^-900 range, no single tie in
+-// a * c + b (the scalar fix stays, inline, for the helper here: rare), and a
+-// result that is zero or a normal single (no NaN, overflow or NI flush). The
+-// rest, and any lane failing, calls the interpreter for the whole op, as the
+-// scalar path does when one of its lanes fails.
+-void EmitPairedFusedMulAddSub(std::vector<u8>& body, const WasmStateLayout& layout,
+-                              const PPCAnalyst::CodeOp& op, bool sub, bool negate, u32 c_lane,
+-                              bool splat_c, u32 downcount)
+-{
+-  const UGeckoInstruction inst = op.inst;
+-  const u32 va = WasmV128ScratchLocal(0), vc = WasmV128ScratchLocal(1);
+-  const u32 vb = WasmV128ScratchLocal(2), vr = WasmV128ScratchLocal(3);
+-  const auto simd = [&](u32 code) {
+-    body.push_back(0xfd);
+-    EmitU32Leb(body, code);
+-  };
+-  constexpr u32 SHUFFLE = 0x0d, EXTRACT = 0x21,
+-                EQ = 0x47, LT = 0x49, LE = 0x4b, GE = 0x4c, AND = 0x4e, ANDNOT = 0x4f, OR = 0x50,
+-                DEMOTE = 0x5e, PROMOTE = 0x5f, ALL_TRUE = 0xc3, ADD_I64 = 0xce, EQ_I64 = 0xd6,
+-                ABS = 0xec, NEG = 0xed, MUL = 0xf2, MADD = 0x107;
+-  const auto load = [&](u32 offset) { EmitStateLoadV128(body, offset); };
+-  const auto i64x2 = [&](u64 v) { EmitSplatConst64(body, v); };  // 0146
+-  const auto f64x2 = [&](double v) { i64x2(std::bit_cast<u64>(v)); };
+-  const auto get = [&](u32 l) { EmitLocalGet(body, l); };
+-  const auto abs_of = [&](u32 l) {
+-    get(l);
+-    simd(ABS);
+-  };
+-  // |x| == 0, or 2^-1022 <= |x| < inf (EmitIsZeroOrNormalDouble per lane;
+-  // NaN compares false).
+-  const auto zero_or_normal = [&](u32 l) {
+-    abs_of(l); f64x2(0.0); simd(EQ);
+-    abs_of(l); f64x2(0x1p-1022); simd(GE);
+-    abs_of(l); f64x2(std::numeric_limits<double>::infinity()); simd(LT);
+-    simd(AND);
+-    simd(OR);
+-  };
+-
+-  load(PsOffset(layout, inst.FA, 0));
+-  EmitLocalSet(body, va);
+-  load(PsOffset(layout, inst.FC, 0));
+-  if (splat_c)
+-  {
+-    // ps_madds0/1: frC's lane c_lane in both lanes.
+-    body.push_back(0x22);  // local.tee
+-    EmitU32Leb(body, vc);
+-    get(vc);
+-    simd(SHUFFLE);
+-    for (int k = 0; k < 2; ++k)
+-      for (u32 i = 0; i < 8; ++i)
+-        body.push_back(static_cast<u8>(c_lane * 8 + i));
+-  }
+-  EmitLocalSet(body, vc);
+-  load(PsOffset(layout, inst.FB, 0));
+-  if (sub)
+-    simd(NEG);
+-  EmitLocalSet(body, vb);
+-
+-  // The mask, all-ones per passing lane: a and frC zero or normal before
+-  // Force25Bit (a denormal frC rounds to zero there, its product does not).
+-  zero_or_normal(va);
+-  zero_or_normal(vc);
+-  simd(AND);
+-  // Force25Bit(c) = (c & ~0x7ffffff) + (c & 0x8000000), on the bits.
+-  get(vc); i64x2(0xfffffffff8000000ull); simd(AND);
+-  get(vc); i64x2(0x8000000ull); simd(AND);
+-  simd(ADD_I64);
+-  EmitLocalSet(body, vc);
+-  // A zero a or frC with b finite, or the range of 0129's fused path.
+-  get(va); f64x2(0.0); simd(EQ);
+-  get(vc); f64x2(0.0); simd(EQ);
+-  simd(OR);
+-  abs_of(vb); f64x2(std::numeric_limits<double>::infinity()); simd(LT);
+-  simd(AND);
+-  abs_of(va); f64x2(0x1p995); simd(LE);
+-  abs_of(vc); f64x2(0x1p995); simd(LE);
+-  simd(AND);
+-  abs_of(vb); f64x2(0x1p995); simd(LE);
+-  simd(AND);
+-  get(va); get(vc); simd(MUL); simd(ABS); f64x2(0x1p-900); simd(GE);
+-  simd(AND);
+-  simd(OR);
+-  simd(AND);
+-  // r = fma(a, c, b), rounded once.
+-  get(va); get(vc); get(vb); simd(MADD);
+-  body.push_back(0x22);  // local.tee
+-  EmitU32Leb(body, vr);
+-  // No single tie: the 29 bits below single precision are not exactly half.
+-  i64x2(0x1fffffffull); simd(AND); i64x2(0x10000000ull); simd(EQ_I64);
+-  simd(ANDNOT);
+-  // r is zero or rounds to a normal single (EmitIsZeroOrNormalSingleResult).
+-  abs_of(vr); f64x2(0.0); simd(EQ);
+-  abs_of(vr); f64x2(0x1p-126); simd(GE);
+-  abs_of(vr); i64x2(0x47effffff0000000ull); simd(LT);
+-  simd(AND);
+-  simd(OR);
+-  simd(AND);
+-  simd(ALL_TRUE);
+-  HintNextIf(body, true);  // a lane leaves the fast path rarely
+-  body.push_back(0x04);
+-  body.push_back(0x40);
+-  // ForceSingle both lanes, then nmadd/nmsub negate the rounded result.
+-  EmitLocalGet(body, 0);
+-  get(vr);
+-  simd(DEMOTE);
+-  simd(PROMOTE);
+-  if (negate)
+-    simd(NEG);
+-  body.push_back(0x22);  // local.tee
+-  EmitU32Leb(body, vr);
+-  EmitStateStoreV128Suffix(body, PsOffset(layout, inst.FD, 0));
+-  const u32 r0 = WasmFpScratchLocal(0);
+-  get(vr);
+-  simd(EXTRACT);
+-  body.push_back(0x00);
+-  EmitLocalSet(body, r0);
+-  EmitSetFprfZeroOrNormal(body, layout, r0, 0, op.wantsFPRF);
+-  // 0146: out of the op's block; the one helper call after the MSR if serves
+-  // both a failed lane and a failed MSR test.
+-  body.push_back(0x0c);  // br
+-  EmitU32Leb(body, 2);
+-  body.push_back(0x0b);
+-}
+-
+-// Patch 0143: ps_add, ps_sub, ps_mul, ps_muls0, ps_muls1 with both lanes in
+-// f64x2 (no relaxed op: any mode). Inside the MSR fast-path if: emits
+-// `if (every lane passes) { store both lanes, FPRF } else helper end`. A lane
+-// passes exactly where EmitFpArithLane computes it inline: for the muls, a
+-// frC that is not a (nonzero) denormal, rounded to 25 bits (Force25Bit); then
+-// a result that is zero or rounds to a normal single (no NaN, no overflow, no
+-// NI flush below 2^-126). Any lane failing sends the whole op to the
+-// interpreter, as the scalar path does.
+-void EmitPairedSimdArith(std::vector<u8>& body, const WasmStateLayout& layout,
+-                         const PPCAnalyst::CodeOp& op, FpArithKind kind, u32 c_lane, bool splat_c,
+-                         u32 downcount)
+-{
+-  const UGeckoInstruction inst = op.inst;
+-  const u32 va = WasmV128ScratchLocal(0), vx = WasmV128ScratchLocal(1),
+-            vr = WasmV128ScratchLocal(2);
+-  const auto simd = [&](u32 code) {
+-    body.push_back(0xfd);
+-    EmitU32Leb(body, code);
+-  };
+-  constexpr u32 SHUFFLE = 0x0d, EXTRACT = 0x21,
+-                EQ = 0x47, NE = 0x48, LT = 0x49, GE = 0x4c, AND = 0x4e, OR = 0x50, DEMOTE = 0x5e,
+-                PROMOTE = 0x5f, ALL_TRUE = 0xc3, ADD_I64 = 0xce, ABS = 0xec, ADD = 0xf0,
+-                SUB = 0xf1, MUL = 0xf2;
+-  const auto load = [&](u32 offset) { EmitStateLoadV128(body, offset); };
+-  const auto i64x2 = [&](u64 v) { EmitSplatConst64(body, v); };  // 0146
+-  const auto f64x2 = [&](double v) { i64x2(std::bit_cast<u64>(v)); };
+-  const auto get = [&](u32 l) { EmitLocalGet(body, l); };
+-  const auto abs_of = [&](u32 l) {
+-    get(l);
+-    simd(ABS);
+-  };
+-
+-  load(PsOffset(layout, inst.FA, 0));
+-  EmitLocalSet(body, va);
+-  const bool mul = kind == FpArithKind::Mul;
+-  if (mul)
+-  {
+-    load(PsOffset(layout, inst.FC, 0));
+-    if (splat_c)
+-    {
+-      // ps_muls0/1: frC's lane c_lane in both lanes.
+-      body.push_back(0x22);  // local.tee
+-      EmitU32Leb(body, vx);
+-      get(vx);
+-      simd(SHUFFLE);
+-      for (int k = 0; k < 2; ++k)
+-        for (u32 i = 0; i < 8; ++i)
+-          body.push_back(static_cast<u8>(c_lane * 8 + i));
+-    }
+-    EmitLocalSet(body, vx);
+-    // frC not a nonzero denormal (EmitIsNotDenormalDouble: zero, normal,
+-    // infinite or NaN; an infinite or NaN product fails the result test).
+-    abs_of(vx); f64x2(0.0); simd(EQ);
+-    abs_of(vx); f64x2(0x1p-1022); simd(GE);
+-    simd(OR);
+-    get(vx); get(vx); simd(NE);
+-    simd(OR);
+-    // Force25Bit(c) = (c & ~0x7ffffff) + (c & 0x8000000), on the bits.
+-    get(vx); i64x2(0xfffffffff8000000ull); simd(AND);
+-    get(vx); i64x2(0x8000000ull); simd(AND);
+-    simd(ADD_I64);
+-    EmitLocalSet(body, vx);
+-    get(va); get(vx); simd(MUL);
+-  }
+-  else
+-  {
+-    load(PsOffset(layout, inst.FB, 0));
+-    EmitLocalSet(body, vx);
+-    get(va); get(vx); simd(kind == FpArithKind::Add ? ADD : SUB);
+-  }
+-  EmitLocalSet(body, vr);
+-  // r is zero or rounds to a normal single (EmitIsZeroOrNormalSingleResult).
+-  abs_of(vr); f64x2(0.0); simd(EQ);
+-  abs_of(vr); f64x2(0x1p-126); simd(GE);
+-  abs_of(vr); i64x2(0x47effffff0000000ull); simd(LT);
+-  simd(AND);
+-  simd(OR);
+-  if (mul)
+-    simd(AND);
+-  simd(ALL_TRUE);
+-  HintNextIf(body, true);  // a lane leaves the fast path rarely
+-  body.push_back(0x04);
+-  body.push_back(0x40);
+-  EmitLocalGet(body, 0);
+-  get(vr);
+-  simd(DEMOTE);
+-  simd(PROMOTE);
+-  body.push_back(0x22);  // local.tee
+-  EmitU32Leb(body, vr);
+-  EmitStateStoreV128Suffix(body, PsOffset(layout, inst.FD, 0));
+-  const u32 r0 = WasmFpScratchLocal(0);
+-  get(vr);
+-  simd(EXTRACT);
+-  body.push_back(0x00);
+-  EmitLocalSet(body, r0);
+-  EmitSetFprfZeroOrNormal(body, layout, r0, 0, op.wantsFPRF);
+-  // 0146: out of the op's block; the one helper call after the MSR if serves
+-  // both a failed lane and a failed MSR test.
+-  body.push_back(0x0c);  // br
+-  EmitU32Leb(body, 2);
+-  body.push_back(0x0b);
+-}
+-
+ // fadd/fsub/fmul/fdiv (63), their single forms (59), ps_add/ps_sub/ps_mul/
+ // ps_muls0/ps_muls1 (4). FMA-family subops go to the interpreter helper.
+ void EmitExactFpArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5667,19 +6046,15 @@ void EmitExactFpArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
+     return;
+   }
+ 
+-  // 0141/0143 paths: one block per op (0146), so a failed lane and a failed
+-  // MSR test share one helper call after the MSR if.
+-  const bool vector_fma = paired && (kind == FpArithKind::MulAdd || kind == FpArithKind::MulSub) &&
+-                          s_fused_madd.load(std::memory_order_relaxed) &&
+-                          (DolphinWebDisableMask() & DOLPHIN_WEB_DISABLE_INLINE_FMA) == 0;
+-  const bool vector_arith =
+-      !vector_fma && paired &&
+-      (kind == FpArithKind::Add || kind == FpArithKind::Sub || kind == FpArithKind::Mul) &&
+-      !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_NATIVE_PS);
+-  if (vector_fma || vector_arith)
++  const bool fused = s_fused_madd.load(std::memory_order_relaxed) &&
++                     (DolphinWebDisableMask() & DOLPHIN_WEB_DISABLE_INLINE_FMA) == 0;
++  const bool madd = kind == FpArithKind::MulAdd || kind == FpArithKind::MulSub;
++  if (madd ? fused :
++             kind != FpArithKind::Div &&
++                 !(paired && DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_NATIVE_PS)))
+   {
+-    body.push_back(0x02);  // block $done
+-    body.push_back(0x40);
++    EmitFastFpArithmetic(body, layout, op, downcount, kind, negate, c_lane0, c_lane0 == c_lane1);
++    return;
+   }
+   EmitFpFastPathMsrCondition(body, layout);
+   HintNextIf(body, true);  // FP exceptions off
+@@ -5687,24 +6062,6 @@ void EmitExactFpArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
+   body.push_back(0x40);
+   EmitI32Const(body, 1);
+   EmitLocalSet(body, 3);
+-  if (vector_fma)
+-  {
+-    EmitPairedFusedMulAddSub(body, layout, op, kind == FpArithKind::MulSub, negate, c_lane0,
+-                             c_lane0 == c_lane1, downcount);
+-    body.push_back(0x0b);  // end MSR if
+-    EmitFpCall(body, op, downcount);
+-    body.push_back(0x0b);  // end block $done
+-    return;
+-  }
+-  // 0143: ps_add/sub/mul/muls0/1 in f64x2 (off with DISABLE_NATIVE_PS).
+-  if (vector_arith)
+-  {
+-    EmitPairedSimdArith(body, layout, op, kind, c_lane0, c_lane0 == c_lane1, downcount);
+-    body.push_back(0x0b);  // end MSR if
+-    EmitFpCall(body, op, downcount);
+-    body.push_back(0x0b);  // end block $done
+-    return;
+-  }
+   const u32 r0 = WasmFpScratchLocal(0), r1 = WasmFpScratchLocal(1), raw = WasmFpScratchLocal(2);
+   // fmadds alone sets FI from the rounding (FI = unrounded != result).
+   const bool fmadds_fi = inst.OPCD == 59 && inst.SUBOP5 == 29;
+@@ -5716,11 +6073,12 @@ void EmitExactFpArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
+   HintNextIf(body, true);  // zero or normal results
+   body.push_back(0x04);
+   body.push_back(0x40);
+-  EmitStoreFprLaneFromLocal(body, layout, inst.FD, 0, r0);
++  if (single && !paired)
++    EmitStoreFprBoth(body, layout, inst.FD, r0);
++  else
++    EmitStoreFprLaneFromLocal(body, layout, inst.FD, 0, r0);
+   if (paired)
+     EmitStoreFprLaneFromLocal(body, layout, inst.FD, 1, r1);
+-  else if (single)
+-    EmitStoreFprLaneFromLocal(body, layout, inst.FD, 1, r0);
+   // fmul and fmuls also clear FI/FR, fmadds sets FI and clears FR; the
+   // paired forms leave both.
+   const bool clears_fi_fr = !paired && (kind == FpArithKind::Mul || fmadds_fi);
+@@ -5739,10 +6097,10 @@ void EmitExactFpArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
+     EmitStateStoreU32Suffix(body, layout.fpscr_offset);
+   }
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -5796,13 +6154,12 @@ void EmitExactFrsp(std::vector<u8>& body, const WasmStateLayout& layout,
+   body.push_back(0x72);
+   EmitStateStoreU32Suffix(body, layout.fpscr_offset);
+   EmitSetFprfZeroOrNormal(body, layout, rounded, 0, op.wantsFPRF);
+-  EmitStoreFprLaneFromLocal(body, layout, inst.FD, 0, rounded);
+-  EmitStoreFprLaneFromLocal(body, layout, inst.FD, 1, rounded);
++  EmitStoreFprBoth(body, layout, inst.FD, rounded);
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -5878,12 +6235,13 @@ void EmitExactFctiwz(std::vector<u8>& body, const WasmStateLayout& layout,
+   body.push_back(0xad);  // i64.extend_i32_u
+   body.push_back(0x84);  // i64.or
+   EmitStateStoreI64Suffix(body, PsOffset(layout, inst.FD, 0));
+-  body.push_back(0x05);
+-  EmitFctiwzImportCall(body, op, downcount);
+-  body.push_back(0x0b);
+-  body.push_back(0x05);
+-  EmitFctiwzImportCall(body, op, downcount);
+-  body.push_back(0x0b);
++  for (int arm = 0; arm < 2; ++arm)
++  {
++    body.push_back(0x05);
++    if (!EmitSideExit(body))
++      EmitFctiwzImportCall(body, op, downcount);
++    body.push_back(0x0b);
++  }
+ }
+ 
+ void EmitFctiwzFast(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5913,29 +6271,17 @@ void EmitUnaryFpBitExact(std::vector<u8>& body, const WasmStateLayout& layout,
+ {
+   const UGeckoInstruction inst = op.inst;
+ 
+-  constexpr u64 SIGN = u64{1} << 63;
+   EmitFpuAvailableOrFallback(body, op, layout, downcount);
+   EmitStateStoreU32Prefix(body);
+-  EmitStateLoadI64(body, PsOffset(layout, inst.FB, 0));
+-  if (inst.SUBOP10 == 40)
+-  {
+-    EmitI64Const(body, SIGN);
+-    body.push_back(0x85);  // i64.xor
+-  }
+-  else if (inst.SUBOP10 == 136)
+-  {
+-    EmitI64Const(body, SIGN);
+-    body.push_back(0x84);  // i64.or
+-  }
+-  else
+-  {
+-    EmitI64Const(body, ~SIGN);
+-    body.push_back(0x83);  // i64.and
+-  }
+-  EmitStateStoreI64Suffix(body, PsOffset(layout, inst.FD, 0));
++  EmitStateLoadF64(body, PsOffset(layout, inst.FB, 0));
++  if (inst.SUBOP10 != 40)  // fabs, fnabs
++    body.push_back(0x99);  // f64.abs
++  if (inst.SUBOP10 != 264)  // fneg, fnabs
++    body.push_back(0x9a);  // f64.neg
++  EmitStateStoreF64Suffix(body, PsOffset(layout, inst.FD, 0));
+ 
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -5955,10 +6301,79 @@ void EmitFloatCompareResult(std::vector<u8>& body, const WasmStateLayout& layout
+   EmitStateStoreU32Suffix(body, layout.fpscr_offset);
+ }
+ 
++// In region code: a NaN goes to the helper; else the CR field gets LT in bit 62 with bit 63,
++// and a low word that is zero only for EQ, which GetField and EmitCrBit read.
++void EmitRegionFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
++                            const PPCAnalyst::CodeOp& op, u32 downcount)
++{
++  const UGeckoInstruction inst = op.inst;
++  constexpr u32 LESS = 2, GREATER = 3;  // i32 locals
++  const u32 a = WasmFpScratchLocal(0), b = WasmFpScratchLocal(1);
++  const u32 field = CrFieldOffset(layout, inst.CRFD);
++  const auto compare = [&](u32 x, u32 y, u8 test) {
++    EmitLocalGet(body, x);
++    EmitLocalGet(body, y);
++    body.push_back(test);
++  };
++  const auto shifted = [&](u32 local, u32 by) {
++    EmitLocalGet(body, local);
++    EmitI32Const(body, by);
++    body.push_back(0x74);  // i32.shl
++  };
++  EmitFpFastOrHelper(body, layout, op, downcount, [&] {
++    EmitStateLoadF64(body, PsOffset(layout, inst.FA, 0));
++    EmitLocalSet(body, a);
++    EmitStateLoadF64(body, PsOffset(layout, inst.FB, 0));
++    EmitLocalSet(body, b);
++    for (const u32 operand : {a, b})
++    {
++      compare(operand, operand, 0x62);  // f64.ne
++      HintNextIf(body, false);  // a NaN
++      body.insert(body.end(), {0x0d, 0x00});  // br_if $helper
++    }
++    compare(a, b, 0x63);  // f64.lt
++    EmitLocalSet(body, LESS);
++    compare(a, b, 0x64);  // f64.gt
++    EmitLocalSet(body, GREATER);
++    EmitStateStoreU32Prefix(body);
++    EmitLocalGet(body, LESS);
++    EmitLocalGet(body, GREATER);
++    body.push_back(0x72);  // i32.or
++    EmitStateStoreU32Suffix(body, field);
++    EmitStateStoreU32Prefix(body);
++    shifted(LESS, 31);
++    shifted(LESS, 30);
++    body.push_back(0x72);
++    EmitStateStoreU32Suffix(body, field + sizeof(u32));
++    // FPCC: 8, 4 or 2.
++    EmitStateStoreU32Prefix(body);
++    EmitStateLoadU32(body, layout.fpscr_offset);
++    EmitI32Const(body, ~static_cast<u32>(FPCC_MASK));  // FPRF's C bit is kept
++    body.push_back(0x71);
++    EmitI32Const(body, 2);
++    shifted(LESS, 1);
++    body.push_back(0x74);  // 2 << (2 * less + greater)
++    EmitLocalGet(body, GREATER);
++    body.push_back(0x74);
++    EmitI32Const(body, FPRF_SHIFT);
++    body.push_back(0x74);
++    body.push_back(0x72);
++    EmitStateStoreU32Suffix(body, layout.fpscr_offset);
++  });
++  t_fused_cr = {.valid = true, .field = inst.CRFD, .ra = inst.FA, .rb = inst.FB, .is_float = true};
++  t_fused_cr.fprs[inst.FA] = true;
++  t_fused_cr.fprs[inst.FB] = true;
++}
++
+ void EmitFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
+                       const PPCAnalyst::CodeOp& op, u32 downcount)
+ {
+   const UGeckoInstruction inst = op.inst;
++  if (s_wasm_fragment_relocs)
++  {
++    EmitRegionFloatCompare(body, layout, op, downcount);
++    return;
++  }
+ 
+   EmitStateLoadU32(body, layout.msr_offset);
+   EmitI32Const(body, 1u << 13);
+@@ -6008,6 +6423,12 @@ void EmitFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
+ void EmitAlignedFloatFastPathCondition(std::vector<u8>& body, const WasmStateLayout& layout,
+                                        bool l1_cache, u32 bytes = sizeof(u32))
+ {
++  if (const u32 mask = t_region_guards && !l1_cache ? RamViewMask(layout) : 0)
++  {
++    EmitRamViewOffset(body);
++    EmitRamViewTest(body, mask, 3);
++    return;
++  }
+   EmitMsrFpOnLittleEndianOff(body, layout);
+ 
+   EmitLocalGet(body, 1);
+@@ -6089,6 +6510,18 @@ void EmitDirectStfsToGatherPipe(std::vector<u8>& body, const WasmStateLayout& la
+ void EmitDirectLfdFromRam(std::vector<u8>& body, const WasmStateLayout& layout,
+                           UGeckoInstruction inst)
+ {
++  if (RamViewMask(layout) != 0)
++  {
++    EmitStateStoreU32Prefix(body);
++    EmitRamAddress(body, layout);
++    EmitSimd(body, 0x5d);  // v128.load64_zero
++    EmitRamMemarg(body, layout, 0);
++    EmitSwizzle(body, layout, PowerPC::JitConstant::SwapDouble);
++    EmitSimd(body, SIMD_EXTRACT_F64);
++    body.push_back(0x00);
++    EmitStateStoreF64Suffix(body, PsOffset(layout, inst.FD, 0));
++    return;
++  }
+   EmitStateStoreU32Prefix(body);
+   EmitLoadU32BigEndianFromRamAddressOffset(body, layout, 0);
+   body.push_back(0xad);  // i64.extend_i32_u
+@@ -6117,6 +6550,16 @@ void EmitDirectLfdFromL1(std::vector<u8>& body, const WasmStateLayout& layout,
+ void EmitDirectStfdToRam(std::vector<u8>& body, const WasmStateLayout& layout,
+                          UGeckoInstruction inst)
+ {
++  if (RamViewMask(layout) != 0)
++  {
++    EmitRamAddress(body, layout);
++    EmitStateLoadV128(body, PsOffset(layout, inst.FS, 0));
++    EmitSwizzle(body, layout, PowerPC::JitConstant::SwapDouble);
++    EmitSimd(body, 0x5b);  // v128.store64_lane
++    EmitRamMemarg(body, layout, 0);
++    body.push_back(0x00);
++    return;
++  }
+   EmitStateLoadI64(body, PsOffset(layout, inst.FS, 0));
+   EmitI64Const(body, 32);
+   body.push_back(0x88);  // i64.shr_u
+@@ -6146,12 +6589,78 @@ void EmitDirectStfdToL1(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitStoreU32BigEndianToL1AddressOffset(body, layout, sizeof(u32));
+ }
+ 
++// Goes to $slow (label 0) unless ps0 of the v128 local `pair` is what `single` holds, the
++// same pair rounded to single.
++void EmitBranchUnlessSinglePs0(std::vector<u8>& body, u32 pair, u32 single)
++{
++  EmitLocalGet(body, single);
++  EmitSimd(body, SIMD_PROMOTE);
++  EmitSimd(body, SIMD_EXTRACT_F64);
++  body.push_back(0x00);
++  EmitLocalGet(body, pair);
++  EmitSimd(body, SIMD_EXTRACT_F64);
++  body.push_back(0x00);
++  body.push_back(0x62);  // f64.ne
++  HintNextIf(body, false);  // a double, or a NaN
++  body.insert(body.end(), {0x0d, 0x00});  // br_if $slow
++}
++
++// lfs from RAM: one load of the word into every lane, swapped and widened. A NaN keeps its
++// bits, which the promotion would not do.
++void EmitSimdLfs(std::vector<u8>& body, const WasmStateLayout& layout, u32 fd)
++{
++  const u32 v = WasmV128ScratchLocal(0);
++  EmitRamAddress(body, layout);
++  EmitSimd(body, 0x09);  // v128.load32_splat
++  EmitRamMemarg(body, layout, 0);
++  EmitSwizzle(body, layout, PowerPC::JitConstant::SwapWords);
++  EmitLocalSet(body, v);
++  for (int i = 0; i < 2; ++i)
++  {
++    EmitLocalGet(body, v);
++    EmitSimd(body, 0x1f);  // f32x4.extract_lane
++    body.push_back(0x00);
++  }
++  body.push_back(0x5c);  // f32.ne
++  HintNextIf(body, false);  // a NaN
++  body.insert(body.end(), {0x04, 0x40});
++  if (!EmitSideExit(body))
++  {
++    EmitLocalGet(body, v);
++    EmitSimd(body, 0x1b);  // i32x4.extract_lane
++    body.push_back(0x00);
++    EmitLocalSet(body, 2);
++    EmitConvertToDouble(body, 2);
++    EmitLocalSet(body, 6);
++    EmitStoreFprBoth(body, layout, fd, 6);
++  }
++  body.push_back(0x05);
++  EmitLocalGet(body, v);
++  EmitSimd(body, SIMD_PROMOTE);
++  EmitLocalSet(body, v);
++  EmitStoreFprPair(body, layout, fd, v);
++  body.push_back(0x0b);
++}
++
+ // lfs and stfs for region code, with the conversion emitted once instead of in each memory
+ // arm to keep hot code small. Blocks outside regions keep their bytes and cache keys.
+ void EmitRegionLfs(std::vector<u8>& body, const WasmStateLayout& layout,
+                    const PPCAnalyst::CodeOp& op, u32 downcount)
+ {
+   const UGeckoInstruction inst = op.inst;
++  if (const u32 mask = RamViewMask(layout))
++  {
++    EmitRamViewOffset(body);
++    EmitRamViewTest(body, mask, 3);
++    HintNextIf(body, true);  // aligned, in RAM
++    body.insert(body.end(), {0x04, 0x40});
++    EmitSimdLfs(body, layout, inst.FD);
++    body.push_back(0x05);
++    if (!EmitMemorySideExit(body))
++      EmitLfsImportCall(body, inst, op.address, downcount);
++    body.push_back(0x0b);
++    return;
++  }
+   // block $done  block $bits  <bits to local 2, br $bits; or helper, br $done>  end
+   // <convert, store>  end
+   body.insert(body.end(), {0x02, 0x40, 0x02, 0x40});
+@@ -6184,6 +6693,34 @@ void EmitRegionStfs(std::vector<u8>& body, const WasmStateLayout& layout,
+                     const PPCAnalyst::CodeOp& op, u32 downcount)
+ {
+   const UGeckoInstruction inst = op.inst;
++  // Only a value that a single holds exactly takes the short way, so its conversion is exact.
++  const u32 mask = RamViewMask(layout);
++  if (mask != 0)
++  {
++    const u32 pair = WasmV128ScratchLocal(0), single = WasmV128ScratchLocal(1);
++    body.insert(body.end(), {0x02, 0x40, 0x02, 0x40});  // block $done  block $slow
++    EmitRamViewOffset(body);
++    EmitI32Const(body, mask | 3);
++    body.push_back(0x71);  // i32.and
++    body.insert(body.end(), {0x0d, 0x00});  // br_if $slow; no hint, as below
++    EmitStateLoadV128(body, PsOffset(layout, inst.FS, 0));
++    body.push_back(0x22);  // local.tee
++    EmitU32Leb(body, pair);
++    EmitSimd(body, SIMD_DEMOTE);
++    EmitLocalSet(body, single);
++    EmitBranchUnlessSinglePs0(body, pair, single);
++    EmitRamAddress(body, layout);
++    EmitLocalGet(body, single);
++    EmitSwizzle(body, layout, PowerPC::JitConstant::SwapWords);
++    EmitSimd(body, 0x5a);  // v128.store32_lane
++    EmitRamMemarg(body, layout, 0);
++    body.insert(body.end(), {0x00, 0x0c, 0x01, 0x0b});  // lane 0; br $done; end $slow
++    if (EmitFpStoreSideExit(body))
++    {
++      body.push_back(0x0b);  // end $done
++      return;
++    }
++  }
+   // The helper reads the register by itself.
+   EmitStateLoadF64(body, PsOffset(layout, inst.FS, 0));
+   EmitConvertToSingle(body, false);
+@@ -6206,6 +6743,8 @@ void EmitRegionStfs(std::vector<u8>& body, const WasmStateLayout& layout,
+   body.push_back(0x05);
+   EmitStfsImportCall(body, inst, op.address, downcount);
+   body.insert(body.end(), {0x0b, 0x0b, 0x0b});
++  if (mask != 0)
++    body.push_back(0x0b);  // end $done
+ }
+ 
+ void EmitFloatLoadStore(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -6280,6 +6819,8 @@ void EmitFloatLoadStore(std::vector<u8>& body, const WasmStateLayout& layout,
+ void EmitHighMem1FloatCondition(std::vector<u8>& body, const WasmStateLayout& layout, u32 bytes)
+ {
+   EmitAlignedFloatFastPathCondition(body, layout, false, bytes);
++  if (t_region_guards && RamViewMask(layout) != 0)
++    return;  // the view test covers it
+   EmitLocalGet(body, 1);
+   EmitI32Const(body, 0x80000000);
+   body.push_back(0x71);
+@@ -6300,14 +6841,17 @@ void EmitLfdLoad(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitDirectLfdFromRam(body, layout, inst);
+ 
+   body.push_back(0x05);
+-  EmitAlignedFloatFastPathCondition(body, layout, true, sizeof(u64));
+-  body.push_back(0x04);
+-  body.push_back(0x40);
+-  EmitDirectLfdFromL1(body, layout, inst);
++  if (!EmitMemorySideExit(body))
++  {
++    EmitAlignedFloatFastPathCondition(body, layout, true, sizeof(u64));
++    body.push_back(0x04);
++    body.push_back(0x40);
++    EmitDirectLfdFromL1(body, layout, inst);
+ 
+-  body.push_back(0x05);
+-  EmitLfdImportCall(body, inst, op.address, downcount);
+-  body.push_back(0x0b);
++    body.push_back(0x05);
++    EmitLfdImportCall(body, inst, op.address, downcount);
++    body.push_back(0x0b);
++  }
+   body.push_back(0x0b);
+ 
+   if (update)
+@@ -6330,14 +6874,17 @@ void EmitStfdStore(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitDirectStfdToRam(body, layout, inst);
+ 
+   body.push_back(0x05);
+-  EmitAlignedFloatFastPathCondition(body, layout, true, sizeof(u64));
+-  body.push_back(0x04);
+-  body.push_back(0x40);
+-  EmitDirectStfdToL1(body, layout, inst);
++  if (!EmitMemorySideExit(body))
++  {
++    EmitAlignedFloatFastPathCondition(body, layout, true, sizeof(u64));
++    body.push_back(0x04);
++    body.push_back(0x40);
++    EmitDirectStfdToL1(body, layout, inst);
+ 
+-  body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
+-  body.push_back(0x0b);
++    body.push_back(0x05);
++    EmitFpCall(body, op, downcount);
++    body.push_back(0x0b);
++  }
+   body.push_back(0x0b);
+ 
+   if (update)
+@@ -6389,7 +6936,8 @@ void EmitMultipleWordMemory(std::vector<u8>& body, const WasmStateLayout& layout
+     }
+   }
+   body.push_back(0x05);
+-  EmitSystemCall(body, op, downcount);
++  if (!EmitMemorySideExit(body))
++    EmitSystemCall(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -6448,21 +6996,18 @@ void EmitPairedSingleMerge(std::vector<u8>& body, const WasmStateLayout& layout,
+ 
+   EmitFpuAvailableOrFallback(body, op, layout, downcount);
+ 
+-  EmitStateLoadI64(body, PsOffset(layout, inst.FA, lhs_lane));
+-  EmitLocalSet(body, 4);
+-  EmitStateLoadI64(body, PsOffset(layout, inst.FB, rhs_lane));
+-  EmitLocalSet(body, 5);
+-
+-  EmitStateStoreU32Prefix(body);
+-  EmitLocalGet(body, 4);
+-  EmitStateStoreI64Suffix(body, PsOffset(layout, inst.FD, 0));
+-
+   EmitStateStoreU32Prefix(body);
+-  EmitLocalGet(body, 5);
+-  EmitStateStoreI64Suffix(body, PsOffset(layout, inst.FD, 1));
++  EmitStateLoadV128(body, PsOffset(layout, inst.FA, 0));
++  EmitStateLoadV128(body, PsOffset(layout, inst.FB, 0));
++  EmitSimd(body, SIMD_SHUFFLE);
++  for (u32 i = 0; i < 8; ++i)
++    body.push_back(static_cast<u8>(lhs_lane * 8 + i));
++  for (u32 i = 0; i < 8; ++i)
++    body.push_back(static_cast<u8>(16 + rhs_lane * 8 + i));
++  EmitStateStoreV128Suffix(body, PsOffset(layout, inst.FD, 0));
+ 
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -6495,39 +7040,27 @@ void EmitPairedSingleSum(std::vector<u8>& body, const WasmStateLayout& layout,
+                          const PPCAnalyst::CodeOp& op, u32 downcount)
+ {
+   const UGeckoInstruction inst = op.inst;
+-  const u32 sum_lane = inst.SUBOP5 == 11 ? 1 : 0, other_lane = 1 - sum_lane;
+-  const u32 sum = WasmFpScratchLocal(0), other = WasmFpScratchLocal(1);
+-  EmitFpFastPathMsrCondition(body, layout);
+-  HintNextIf(body, true);  // FP exceptions off
+-  body.push_back(0x04);
+-  body.push_back(0x40);
+-  EmitI32Const(body, 1);
+-  EmitLocalSet(body, 3);
+-  EmitFpArithLane(body, layout, inst, FpArithKind::Add, true, 0, 0, sum, false, UINT32_MAX, 1);
+-  EmitStateLoadF64(body, PsOffset(layout, inst.FC, other_lane));
+-  body.push_back(0x22);  // local.tee
+-  EmitU32Leb(body, other);
+-  EmitIsZeroOrNormalSingleResult(body);
+-  EmitLocalGet(body, 3);
+-  body.push_back(0x71);
+-  EmitLocalSet(body, 3);
+-  EmitLocalGet(body, other);
+-  body.push_back(0xb6);  // f32.demote_f64
+-  body.push_back(0xbb);  // f64.promote_f32
+-  EmitLocalSet(body, other);
+-  EmitLocalGet(body, 3);
+-  HintNextIf(body, true);  // zero or normal results
+-  body.push_back(0x04);
+-  body.push_back(0x40);
+-  EmitStoreFprLaneFromLocal(body, layout, inst.FD, sum_lane, sum);
+-  EmitStoreFprLaneFromLocal(body, layout, inst.FD, other_lane, other);
+-  EmitSetFprfZeroOrNormal(body, layout, sum, 0, op.wantsFPRF);
+-  body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
+-  body.push_back(0x0b);
+-  body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
+-  body.push_back(0x0b);
++  const u32 sum_lane = inst.SUBOP5 == 11 ? 1 : 0;
++  const u32 sum = WasmFpScratchLocal(0), r = WasmV128ScratchLocal(3);
++  EmitFpFastOrHelper(body, layout, op, downcount, [&] {
++    EmitStateLoadV128(body, PsOffset(layout, inst.FC, 0));
++    EmitStateLoadF64(body, PsOffset(layout, inst.FA, 0));
++    EmitStateLoadF64(body, PsOffset(layout, inst.FB, 1));
++    body.push_back(0xa0);  // f64.add
++    EmitSimd(body, SIMD_REPLACE_F64);
++    body.push_back(static_cast<u8>(sum_lane));
++    EmitLocalSet(body, r);
++    EmitCheckSingleResult(body, layout, r, nullptr);
++    EmitLocalGet(body, r);
++    EmitRoundPairToSingle(body);
++    EmitLocalSet(body, r);
++    EmitStoreFprPair(body, layout, inst.FD, r);
++    EmitLocalGet(body, r);
++    EmitSimd(body, SIMD_EXTRACT_F64);
++    body.push_back(static_cast<u8>(sum_lane));
++    EmitLocalSet(body, sum);
++    EmitSetFprfZeroOrNormal(body, layout, sum, 0, op.wantsFPRF);
++  });
+ }
+ 
+ // 0087: ps_neg, ps_mr, ps_nabs, ps_abs: the sign bit of each lane of frB, no
+@@ -6537,29 +7070,15 @@ void EmitPairedSingleUnaryBitExact(std::vector<u8>& body, const WasmStateLayout&
+ {
+   const UGeckoInstruction inst = op.inst;
+   EmitFpuAvailableOrFallback(body, op, layout, downcount);
+-  for (u32 lane = 0; lane < 2; ++lane)
+-  {
+-    EmitStateStoreU32Prefix(body);
+-    EmitStateLoadI64(body, PsOffset(layout, inst.FB, lane));
+-    if (inst.SUBOP10 == 40)  // ps_neg
+-    {
+-      EmitI64Const(body, u64{1} << 63);
+-      body.push_back(0x85);  // i64.xor
+-    }
+-    else if (inst.SUBOP10 == 136)  // ps_nabs
+-    {
+-      EmitI64Const(body, u64{1} << 63);
+-      body.push_back(0x84);  // i64.or
+-    }
+-    else if (inst.SUBOP10 == 264)  // ps_abs
+-    {
+-      EmitI64Const(body, ~(u64{1} << 63));
+-      body.push_back(0x83);  // i64.and
+-    }
+-    EmitStateStoreI64Suffix(body, PsOffset(layout, inst.FD, lane));
+-  }
++  EmitStateStoreU32Prefix(body);
++  EmitStateLoadV128(body, PsOffset(layout, inst.FB, 0));
++  if (inst.SUBOP10 == 136 || inst.SUBOP10 == 264)  // ps_nabs, ps_abs
++    EmitSimd(body, SIMD_ABS_F64);
++  if (inst.SUBOP10 == 136 || inst.SUBOP10 == 40)  // ps_nabs, ps_neg
++    EmitSimd(body, SIMD_NEG_F64);
++  EmitStateStoreV128Suffix(body, PsOffset(layout, inst.FD, 0));
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -6664,10 +7183,10 @@ void EmitApproximateReciprocal(std::vector<u8>& body, const WasmStateLayout& lay
+   EmitStoreFprLaneFromLocal(body, layout, inst.FD, 1, paired ? r1 : r0);
+   EmitSetFprfZeroOrNormal(body, layout, r0, 0, op.wantsFPRF);
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -6811,7 +7330,7 @@ void EmitFrsqrte(std::vector<u8>& body, const WasmStateLayout& layout,
+   EmitStoreFprLaneFromLocal(body, layout, inst.FD, 0, result);
+   EmitSetFprfZeroOrNormal(body, layout, result, 0, op.wantsFPRF);
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
++  EmitRareFp(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -7110,29 +7629,21 @@ void EmitLoadPsqFloatPair(std::vector<u8>& body, const WasmStateLayout& layout,
+   };
+   EmitRamAddress(body, layout);
+   simd(0x5d);  // v128.load64_zero
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
+-  body.push_back(0x22);  // local.tee
+-  EmitU32Leb(body, v);
+-  EmitLocalGet(body, v);
+-  simd(0x0d);  // i8x16.shuffle: each word's bytes reversed; lanes 2, 3 zero
+-  for (const u8 b : {3, 2, 1, 0, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15})
+-    body.push_back(b);
++  EmitRamMemarg(body, layout, 0);
++  EmitSwizzle(body, layout, PowerPC::JitConstant::SwapWords);
+   body.push_back(0x22);
+   EmitU32Leb(body, v);
+-  // A NaN word: (bits & 0x7fffffff) > 0x7f800000.
+-  EmitI32Const(body, 0x7fffffff);
+-  simd(0x11);  // i32x4.splat
+-  simd(0x4e);  // v128.and
+-  EmitI32Const(body, 0x7f800000);
+-  simd(0x11);
+-  simd(0x3b);  // i32x4.gt_s (both sides below 2^31)
+-  simd(0x53);  // v128.any_true
++  EmitLocalGet(body, v);
++  simd(0x42);  // f32x4.ne: the NaN words
++  simd(SIMD_BITMASK_I32);
+   HintNextIf(body, false);  // a NaN is rare
+   body.push_back(0x04);
+   body.push_back(0x40);
+-  EmitLoadPsqFloatLane(body, layout, fd, 0, 0);
+-  EmitLoadPsqFloatLane(body, layout, fd, 1, sizeof(u32));
++  if (!EmitSideExit(body))
++  {
++    EmitLoadPsqFloatLane(body, layout, fd, 0, 0);
++    EmitLoadPsqFloatLane(body, layout, fd, 1, sizeof(u32));
++  }
+   body.push_back(0x05);
+   EmitLocalGet(body, 0);
+   EmitLocalGet(body, v);
+@@ -7154,6 +7665,41 @@ void EmitStorePsqFloatPair(std::vector<u8>& body, const WasmStateLayout& layout,
+     EmitU32Leb(body, code);
+   };
+   constexpr u32 SHR_U = 0xcd, AND = 0x4e, OR = 0x50;
++  // The short way: singles that are no denormal (which psq_st flushes), the common case.
++  using enum PowerPC::JitConstant;
++  body.insert(body.end(), {0x02, 0x40, 0x02, 0x40});  // block $done  block $slow
++  EmitStateLoadV128(body, PsOffset(layout, fs, 0));
++  body.push_back(0x22);  // local.tee
++  EmitU32Leb(body, x);
++  simd(SIMD_DEMOTE);
++  body.push_back(0x22);
++  EmitU32Leb(body, r);
++  simd(SIMD_PROMOTE);
++  EmitLocalGet(body, x);
++  simd(SIMD_NE_F64);
++  // Denormal: 0 < bits << 1 < 0x01000000, unsigned.
++  EmitJitConstant(body, layout, SingleDenormalLimit);
++  EmitLocalGet(body, r);
++  EmitLocalGet(body, r);
++  simd(SIMD_ADD_I32);
++  EmitJitConstant(body, layout, SingleDenormalBias);
++  simd(SIMD_ADD_I32);
++  simd(SIMD_GT_I32);
++  simd(OR);
++  simd(SIMD_BITMASK_I32);
++  HintNextIf(body, false);
++  body.insert(body.end(), {0x0d, 0x00});  // br_if $slow
++  EmitRamAddress(body, layout);
++  EmitLocalGet(body, r);
++  EmitSwizzle(body, layout, SwapWords);
++  simd(0x5b);  // v128.store64_lane
++  EmitRamMemarg(body, layout, 0);
++  body.insert(body.end(), {0x00, 0x0c, 0x01, 0x0b});  // lane 0; br $done; end $slow
++  if (EmitSideExit(body))
++  {
++    body.push_back(0x0b);  // end $done
++    return;
++  }
+   const auto shifted = [&](u32 by, u64 mask) {
+     EmitLocalGet(body, x);
+     EmitI32Const(body, by);
+@@ -7161,8 +7707,6 @@ void EmitStorePsqFloatPair(std::vector<u8>& body, const WasmStateLayout& layout,
+     EmitSplatConst64(body, mask);
+     simd(AND);
+   };
+-  EmitStateLoadV128(body, PsOffset(layout, fs, 0));
+-  EmitLocalSet(body, x);
+   shifted(32, 0xc0000000);
+   shifted(29, 0x3fffffff);
+   simd(OR);
+@@ -7179,9 +7723,8 @@ void EmitStorePsqFloatPair(std::vector<u8>& body, const WasmStateLayout& layout,
+   for (const u8 b : {3, 2, 1, 0, 11, 10, 9, 8, 0, 1, 2, 3, 4, 5, 6, 7})
+     body.push_back(b);
+   simd(0x5b);  // v128.store64_lane
+-  body.push_back(0x00);
+-  EmitU32Leb(body, 0);
+-  body.push_back(0x00);  // lane 0
++  EmitRamMemarg(body, layout, 0);
++  body.insert(body.end(), {0x00, 0x0b});  // lane 0; end $done
+ }
+ 
+ void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -7194,9 +7737,30 @@ void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout
+   EmitEffectiveAddress12(body, layout, inst, update);
+   EmitLocalSet(body, 1);
+ 
+-  EmitPsqFloatFastPathCondition(body, layout, inst, !load);
+-  body.push_back(0x04);
+-  body.push_back(0x40);
++  // In a region: block $done  block $slow  <floats in RAM>  br $done  end  <the rest>  end
++  const u32 view_mask = t_region_guards ? RamViewMask(layout) : 0;
++  if (view_mask != 0)
++  {
++    const auto slow_if = [&] {
++      if (load)
++        HintNextIf(body, false);
++      body.insert(body.end(), {0x0d, 0x00});  // br_if $slow
++    };
++    body.insert(body.end(), {0x02, 0x40, 0x02, 0x40});
++    EmitRamViewOffset(body);
++    EmitI32Const(body, view_mask);
++    body.push_back(0x71);  // i32.and
++    slow_if();
++    EmitStateLoadU8(body, SprOffset(layout, SPR_GQR0 + inst.I) + (load ? 2 : 0));
++    EmitI32Const(body, 7);  // the type: 0 is a float
++    body.push_back(0x71);
++    slow_if();
++  }
++  else
++  {
++    EmitPsqFloatFastPathCondition(body, layout, inst, !load);
++    body.insert(body.end(), {0x04, 0x40});  // if
++  }
+ 
+   // psq SIMD: both lanes at once (off with DISABLE_NATIVE_PS, like 0143).
+   const bool pair = !inst.W && !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_NATIVE_PS);
+@@ -7236,7 +7800,17 @@ void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout
+     EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
+   }
+ 
+-  body.push_back(0x05);
++  if (view_mask != 0)
++    body.insert(body.end(), {0x0c, 0x01, 0x0b});  // br $done; end $slow
++  else
++    body.push_back(0x05);
++  // By convention GQR0 always says float.
++  const bool floats = inst.I == 0;
++  if (floats && (load ? EmitMemorySideExit(body) : EmitFpStoreSideExit(body)))
++  {
++    body.push_back(0x0b);
++    return;
++  }
+   if (!load)
+   {
+     EmitPsqGatherPipeFloatStoreCondition(body, layout, inst);
+@@ -7256,6 +7830,11 @@ void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout
+     EmitFastCheckGatherPipeIfFull(body, layout);
+ 
+     body.push_back(0x05);
++    if (floats && EmitSideExit(body))
++    {
++      body.insert(body.end(), {0x0b, 0x0b});
++      return;
++    }
+   }
+ 
+   if (load)
+@@ -7309,7 +7888,7 @@ void EmitDcbz(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAna
+   EmitStateLoadU8(body, layout.dcache_enabled_offset);
+   body.push_back(0x45);
+   body.push_back(0x71);
+-  EmitIsMem1LineAddress(body, layout);
++  EmitIsMem1AddressForSize(body, layout, 32);
+   body.push_back(0x71);
+   EmitIsOutsideLowDcbzHackRange(body);
+   body.push_back(0x71);
+@@ -7317,11 +7896,17 @@ void EmitDcbz(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAna
+   body.push_back(0x04);
+   body.push_back(0x40);
+ 
+-  for (u32 offset = 0; offset < 32; offset += sizeof(u32))
+-    EmitStoreZeroU32ToRamAddress(body, layout, offset);
++  for (const u32 offset : {0u, 16u})
++  {
++    EmitRamAddress(body, layout);
++    EmitSplatConst64(body, 0);
++    body.insert(body.end(), {0xfd, 0x0b});  // v128.store
++    EmitRamMemarg(body, layout, offset);
++  }
+ 
+   body.push_back(0x05);
+-  EmitSystemCall(body, op, downcount);
++  if (!EmitMemorySideExit(body))
++    EmitSystemCall(body, op, downcount);
+   body.push_back(0x0b);
+ }
+ 
+@@ -9145,6 +9730,58 @@ bool IsPpcWasmDirectInstructionCandidate(const PPCAnalyst::CodeOp& op)
+ 
+ bool RegionInterpretsInline(const PPCAnalyst::CodeOp& op);
+ 
++// True for the ops that write both halves of their destination FPR, whatever their operands.
++bool WritesWholeFpr(UGeckoInstruction inst)
++{
++  switch (inst.OPCD)
++  {
++  case 4:  // the paired singles, but for the compares, which write no FPR
++  case 48:  // lfs, lfsu
++  case 49:
++  case 56:  // psq_l, psq_lu
++  case 57:
++  case 59:  // single-precision arithmetic
++    return true;
++  case 31:
++    return inst.SUBOP10 == 535 || inst.SUBOP10 == 567;  // lfsx, lfsux
++  case 63:
++    return inst.SUBOP10 == 12;  // frsp
++  default:
++    return false;
++  }
++}
++
++// Loads the FPRs that `op` needs and are not in their locals yet: those it reads, and those
++// it writes in part. Ahead of the op, so that they are loaded on every way through it.
++void EmitFprCacheLoadFor(std::vector<u8>& body, const PPCAnalyst::CodeOp& op)
++{
++  const BitSet32 written = op.GetFregsOut();
++  for (int fpr : op.fregsIn | written)
++  {
++    if (s_fpr_rc.present[fpr] && !s_fpr_rc.loaded[fpr] &&
++        (op.fregsIn[fpr] || !WritesWholeFpr(op.inst)))
++    {
++      EmitFprCacheReload(body, fpr);
++    }
++  }
++  for (int fpr : written)
++    s_fpr_rc.loaded[fpr] = true;
++}
++
++// Those of op i's GPRs that a later op writes again before anything can leave the region.
++BitSet32 DeadGprWrites(std::span<const PPCAnalyst::CodeOp> ops, std::size_t i)
++{
++  BitSet32 dead, open = ops[i].regsOut;
++  for (std::size_t j = i + 1; j < ops.size() && open.Count() != 0; ++j)
++  {
++    if (ops[j].opinfo->type != OpType::Integer || ops[j].canEndBlock)
++      break;
++    dead |= open & ops[j].regsOut;
++    open &= ~ops[j].regsOut;
++  }
++  return dead;
++}
++
+ static std::vector<u8> BuildWasmCachedInterpreterBlockOnce(
+     std::span<const PPCAnalyst::CodeOp> ops, const WasmStateLayout& layout, u32 next_pc,
+     bool write_npc, bool allow_interpret_fallback, bool record_emit_failure)
+@@ -9288,12 +9925,7 @@ static std::vector<u8> BuildWasmCachedInterpreterBlockOnce(
+     for (const PPCAnalyst::CodeOp& op : ops)
+       used_fprs |= op.fregsIn | op.GetFregsOut();
+     for (int fpr : used_fprs)
+-    {
+-      if (fpr < 0 || fpr >= 32)
+-        continue;
+       s_fpr_rc.present[fpr] = true;
+-      EmitFprCacheReload(body, fpr);
+-    }
+   }
+ 
+   u32 downcount = 0;
+@@ -9314,8 +9946,16 @@ static std::vector<u8> BuildWasmCachedInterpreterBlockOnce(
+ 
+     // 0111: an op that writes the recorded compare's operands or field ends it.
+     if (t_fused_cr.valid && ((op.regsOut & t_fused_cr.gprs).Count() != 0 ||
++                             (op.GetFregsOut() & t_fused_cr.fprs).Count() != 0 ||
+                              op.crOut[t_fused_cr.field]))
+       t_fused_cr.valid = false;
++    std::copy(std::begin(s_fpr_rc.dirty), std::end(s_fpr_rc.dirty), s_fpr_rc.dirty_before_op);
++    EmitFprCacheLoadFor(body, op);
++    if (s_wasm_fragment_relocs)
++    {
++      t_region_op_cycles = downcount - op.opinfo->num_cycles;
++      t_region_dead_gprs = DeadGprWrites(ops, static_cast<std::size_t>(&op - ops.data()));
++    }
+     t_region_op = &op;
+     t_dcbx_loop_extra = s_wasm_fragment_relocs ? DcbxLoopExtra(ops, static_cast<std::size_t>(&op - ops.data())) : 0;
+     const bool emitted = EmitWasmSupportedIntegerInstruction(body, layout, op, downcount);
+@@ -9347,6 +9987,7 @@ static std::vector<u8> BuildWasmCachedInterpreterBlockOnce(
+   // §28cx C1: commit all dirty GPR locals to guest memory before the block's
+   // single unconditional exit. The halt early-returns inside the call emitters
+   // already flushed before their call, so every exit path is covered.
++  std::copy(std::begin(s_fpr_rc.dirty), std::end(s_fpr_rc.dirty), s_fpr_rc.dirty_before_op);
+   EmitRegCacheFlushDirty(body);
+ 
+   if (split)
+@@ -9482,6 +10123,8 @@ WasmStateLayout MakeWasmBlockTestLayout(PowerPC::PowerPCState& state, u8* ram, u
+       ram_size,
+       0,
+       0,
++      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&state.region_call_depth) - state_base),
++      static_cast<u32>(reinterpret_cast<std::uintptr_t>(state.jit_constants.data()) - state_base),
+   };
+ }
+ 
+@@ -9854,9 +10497,13 @@ u32 s_chain_cache_epoch = 1;  // never 0, which the state uses for disabled link
+ // Region modules check links against the state's epoch; PublishLinkEpoch writes it.
+ void MoveChainEpoch()
+ {
+-  ++s_chain_cache_epoch;
+-  Core::System::GetInstance().GetPPCState().region_link_epoch =
+-      PowerPC::PowerPCState::REGION_LINKS_OFF;
++  auto& ppc_state = Core::System::GetInstance().GetPPCState();
++  ppc_state.region_link_epoch = PowerPC::PowerPCState::REGION_LINKS_OFF;
++  if (++s_chain_cache_epoch > PowerPC::PowerPCState::REGION_LINK_EPOCH_MASK)
++  {
++    s_chain_cache_epoch = 1;
++    ppc_state.region_links.fill({});
++  }
+ }
+ inline void ClearRegionLookup()
+ {
+@@ -11031,10 +11678,12 @@ bool TryRunRegion(PowerPC::PowerPCState& ppc_state)
+   {
+     code = run(static_cast<int>(reinterpret_cast<std::uintptr_t>(&ppc_state)));
+   }
++  if (code != 2)
++    ppc_state.npc = ppc_state.pc;  // regions only write pc; a helper that stops one writes both
+   s_region_block_profile.pc = 0;
+   // 0142: a guest return passed up past every wasm call, counted with the
+   // call counters (whether or not the region stats are on).
+-  if (code == 3 && ppc_state.region_call_stats_on) [[unlikely]]
++  if (static_cast<u32>(code) > 2 && ppc_state.region_call_stats_on) [[unlikely]]
+     ppc_state.region_call_stats[3] += 1;
+   if (s_region_stats_on)
+   {
+@@ -11049,7 +11698,10 @@ bool TryRunRegion(PowerPC::PowerPCState& ppc_state)
+     }
+     s_region_stats.region_cycles += static_cast<double>(downcount - ppc_state.downcount);
+     if (code == 1)
++    {
+       s_region_stats.region_not_entry += 1;
++      ++s_chain_exit_pcs[ppc_state.pc];
++    }
+     else if (code == 2)
+       s_region_stats.region_stops += 1;
+   }
+@@ -11144,7 +11796,9 @@ int RegionChainNext(int state_ptr)
+     cached = &ppc_state.region_links[(ppc_state.pc >> 2) &
+                                      (PowerPC::PowerPCState::REGION_LINKS - 1)];
+   }
+-  if (cached && cached->tag == (ppc_state.pc | 1) && cached->epoch == s_chain_cache_epoch)
++  const u32 link_key =
++      (ppc_state.pc & ~PowerPC::PowerPCState::REGION_LINK_EPOCH_MASK) | s_chain_cache_epoch;
++  if (cached && cached->key == link_key)
+   {
+     if (!s_regions_enabled.load(std::memory_order_relaxed) || !ppc_state.msr.IR ||
+         !ppc_state.msr.DR || !RegionGuardsHold(ppc_state) ||
+@@ -11184,7 +11838,7 @@ int RegionChainNext(int state_ptr)
+   }
+   if (cached)
+   {
+-    *cached = {ppc_state.pc | 1, target, s_chain_cache_epoch, 0};
++    *cached = {link_key, target};
+     PublishLinkEpoch(ppc_state);
+   }
+   stats.chained += 1;
+@@ -11199,8 +11853,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int DolphinWeb_RegionChainHelper()
+   return static_cast<int>(reinterpret_cast<std::uintptr_t>(&RegionChainNext));
+ }
+ 
+-// For src/aot-region-module.js: [version, links, count, epoch, MSR, MSR bits that must
+-// be set, feature flags, flags that must be clear], the conditions of RegionChainNext.
++// For src/aot-region-module.js: [version, links, count, epoch].
+ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_RegionLinkLayout(u32* out)
+ {
+   const auto& ppc = Core::System::GetInstance().GetPPCState();
+@@ -11208,18 +11861,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void DolphinWeb_RegionLinkLayout(u32* out)
+   const auto offset = [base](const void* field) {
+     return static_cast<u32>(reinterpret_cast<std::uintptr_t>(field) - base);
+   };
+-  static_assert(sizeof(PowerPC::PowerPCState::RegionLink) == 16);
+-  out[0] = 1;
++  static_assert(sizeof(PowerPC::PowerPCState::RegionLink) == 8);
++  out[0] = 2;
+   out[1] = offset(ppc.region_links.data());
+   out[2] = PowerPC::PowerPCState::REGION_LINKS;
+   out[3] = offset(&ppc.region_link_epoch);
+-  UReg_MSR translation{};
+-  translation.IR = 1;
+-  translation.DR = 1;
+-  out[4] = offset(&ppc.msr);
+-  out[5] = translation.Hex;
+-  out[6] = offset(&ppc.feature_flags);
+-  out[7] = FEATURE_FLAG_PERFMON;
+ }
+ 
+ // ?regionchain=0 turns region chaining off (every exit returns to the
+@@ -13959,33 +14605,7 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
+   const bool compiled_block_ends_with_branch =
+       !did_merge && prefix_count > 0 && m_code_buffer[prefix_count - 1].canEndBlock;
+ 
+-  const auto state_base = reinterpret_cast<std::uintptr_t>(&m_ppc_state);
+-  const WasmStateLayout layout = {
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.npc) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(m_ppc_state.gpr) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(m_ppc_state.ps) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(m_ppc_state.cr.fields) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(m_ppc_state.spr) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.msr) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.fpscr) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.feature_flags) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.pagetable_update_pending) -
+-                       state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.xer_ca) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.xer_so_ov) - state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.xer_stringctrl) -
+-                       state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.m_enable_dcache) -
+-                       state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.gather_pipe_ptr) -
+-                       state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.gather_pipe_base_ptr) -
+-                       state_base),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(m_system.GetMemory().GetRAM())),
+-      m_system.GetMemory().GetRamSizeReal(),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(m_system.GetMemory().GetL1Cache())),
+-      m_system.GetMemory().GetL1CacheSize(),
+-  };
++  const WasmStateLayout layout = CurrentWasmStateLayout(m_system);
+   const bool write_npc =
+       did_merge ? merge_write_npc : (compiled_entire_block && !compiled_block_ends_with_branch);
+   const std::span<const PPCAnalyst::CodeOp> ops =
+@@ -15604,21 +16224,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int DolphinWeb_JitOracleRun(u32 word_count, u32
+   JitOracleLoadState(system, s_jit_oracle.input);
+   budget = JIT_ORACLE_STEP_LIMIT;
+   const auto state_base = reinterpret_cast<std::uintptr_t>(&ppc);
+-  const auto offset = [&](const void* field) {
+-    return static_cast<u32>(reinterpret_cast<std::uintptr_t>(field) - state_base);
+-  };
+-  const WasmStateLayout layout = {
+-      offset(&ppc.npc), offset(ppc.gpr), offset(ppc.ps), offset(ppc.cr.fields),
+-      offset(ppc.spr), offset(&ppc.msr), offset(&ppc.fpscr), offset(&ppc.feature_flags),
+-      offset(&ppc.pagetable_update_pending), offset(&ppc.xer_ca), offset(&ppc.xer_so_ov),
+-      offset(&ppc.xer_stringctrl), offset(&ppc.m_enable_dcache), offset(&ppc.gather_pipe_ptr),
+-      offset(&ppc.gather_pipe_base_ptr),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(memory.GetRAM())),
+-      memory.GetRamSizeReal(),
+-      static_cast<u32>(reinterpret_cast<std::uintptr_t>(memory.GetL1Cache())),
+-      memory.GetL1CacheSize(),
+-      offset(&ppc.region_call_depth),
+-  };
++  const WasmStateLayout layout = CurrentWasmStateLayout(system);
+   int result = 0;
+   while (budget && ppc.pc != JIT_ORACLE_SENTINEL_VA &&
+          (ppc.pc - JIT_ORACLE_CODE_VA) < word_count * 4)
+@@ -15797,7 +16403,7 @@ WasmStateLayout CurrentWasmStateLayout(Core::System& system)
+       memory.GetRamSizeReal(),
+       static_cast<u32>(reinterpret_cast<std::uintptr_t>(memory.GetL1Cache())),
+       memory.GetL1CacheSize(),
+-      offset(&ppc.region_call_depth),
++      offset(&ppc.region_call_depth), offset(ppc.jit_constants.data()),
+   };
+ }
+ 
+@@ -15864,6 +16470,9 @@ constexpr u32 WASM_FRAGMENT_PC_LOCAL = 56;  // appended after the block locals 1
+ // locals in Liftoff (research/deep-return-prediction.md §5.4): 64 keeps a
+ // wide margin under the emulator's own frames.
+ constexpr u32 REGION_CALL_DEPTH = 64;
++// What a fragment returns: 0 continue at state.pc, 1 state.pc is no entry, 2 stopped, or,
++// from a guest return, state.pc itself, which a waiting call compares with its continuation.
++constexpr u32 REGION_LAST_CODE = 2;
+ 
+ // The block at pc as the CPU thread would build it (same analyzer, same
+ // direct-candidate prefix), emitted in fragment mode. A region holds only
+@@ -15911,13 +16520,14 @@ bool RegionMaySetSo(const PPCAnalyst::CodeOp& op)
+   return (op.opinfo->flags & FL_SET_OE) != 0 && inst.OE;
+ }
+ 
+-// GPRs the block assigns before any use, outside any nesting, so their loads can go: V8
+-// keeps an unused load because it may trap. Returns none on an unknown instruction.
+-u32 GprsAssignedFirst(std::span<const u8> code)
++// Calls visit(op, immediate, offset of the immediate, blocks open around it) for each
++// instruction of a piece of generated code. False on an unknown one.
++template <typename Visit>
++bool WalkWasmCode(std::span<const u8> code, Visit visit)
+ {
+   std::size_t at = 0;
+   bool known = true;
+-  const auto leb = [&] {  // skips a LEB128, signed or not
++  const auto leb = [&] {  // reads a LEB128, signed or not
+     u32 value = 0;
+     for (u32 shift = 0; at < code.size(); shift += 7)
+     {
+@@ -15931,10 +16541,11 @@ u32 GprsAssignedFirst(std::span<const u8> code)
+     return value;
+   };
+   const auto skip = [&](std::size_t bytes) { at += bytes; };
+-  u32 assigned_first = 0, seen = 0, depth = 0;
++  u32 depth = 0;
+   while (known && at < code.size())
+   {
+     const u8 op = code[at++];
++    const std::size_t immediate_at = at;
+     if (op == 0x02 || op == 0x03 || op == 0x04)  // block, loop, if
+     {
+       skip(1);
+@@ -15945,20 +16556,12 @@ u32 GprsAssignedFirst(std::span<const u8> code)
+       known = depth > 0;
+       depth -= 1;
+     }
+-    else if (op == 0x20 || op == 0x21 || op == 0x22)  // local.get, local.set, local.tee
+-    {
+-      const u32 local = leb();
+-      if (local < WASM_GPR_LOCAL_BASE || local >= WASM_GPR_LOCAL_BASE + 32)
+-        continue;
+-      const u32 bit = 1u << (local - WASM_GPR_LOCAL_BASE);
+-      if ((seen & bit) == 0 && op != 0x20 && depth == 0)
+-        assigned_first |= bit;
+-      seen |= bit;
+-    }
+-    else if (op == 0x0c || op == 0x0d || op == 0x10 || op == 0x12 || op == 0x23 || op == 0x24 ||
++    else if (op == 0x20 || op == 0x21 || op == 0x22 ||  // local.get, local.set, local.tee
++             op == 0x0c || op == 0x0d || op == 0x10 || op == 0x12 || op == 0x23 || op == 0x24 ||
+              op == 0x41 || op == 0x42)  // br, br_if, call, return_call, global.*, i32/i64.const
+     {
+-      leb();
++      const u32 immediate = leb();
++      visit(op, immediate, immediate_at, depth);
+     }
+     else if (op >= 0x28 && op <= 0x3e)  // loads and stores: align, offset
+     {
+@@ -16007,7 +16610,34 @@ u32 GprsAssignedFirst(std::span<const u8> code)
+       known = false;
+     }
+   }
+-  return known && at == code.size() && depth == 0 ? assigned_first : 0;
++  return known && at == code.size() && depth == 0;
++}
++
++// GPRs the block assigns before any use, outside any nesting, so their loads can go: V8
++// keeps an unused load because it may trap. Returns none on an unknown instruction.
++u32 GprsAssignedFirst(std::span<const u8> code)
++{
++  u32 assigned_first = 0, seen = 0;
++  const bool known = WalkWasmCode(code, [&](u8 op, u32 local, std::size_t, u32 depth) {
++    if (op < 0x20 || op > 0x22 || local < WASM_GPR_LOCAL_BASE || local >= WASM_GPR_LOCAL_BASE + 32)
++      return;
++    const u32 bit = 1u << (local - WASM_GPR_LOCAL_BASE);
++    if ((seen & bit) == 0 && op != 0x20 && depth == 0)
++      assigned_first |= bit;
++    seen |= bit;
++  });
++  return known ? assigned_first : 0;
++}
++
++// For each br, by the offset of its immediate: how many blocks of the code are around it.
++std::unordered_map<std::size_t, u32> BranchNesting(std::span<const u8> code)
++{
++  std::unordered_map<std::size_t, u32> nesting;
++  WalkWasmCode(code, [&](u8 op, u32, std::size_t at, u32 depth) {
++    if (op == 0x0c)
++      nesting.emplace(at, depth);
++  });
++  return nesting;
+ }
+ 
+ bool BuildFragmentBlock(Core::System& system, u32 pc, u32 limit, FragmentBlock* out)
+@@ -16198,6 +16828,53 @@ struct RegionFragment
+   std::vector<Reloc> relocs;
+ };
+ 
++struct RegionGprUse
++{
++  BitSet32 hardware;
++  BitSet32 parameters;
++};
++
++// What the GPRs of a function may point to: the hardware or the locked cache, for those built
++// with a lis of their addresses and their copies; and which of r3 to r10 it never writes.
++RegionGprUse FindRegionGprUse(Core::System& system, std::span<const u32> ranges)
++{
++  RegionGprUse use;
++  BitSet32 written;
++  const u8* const ram = system.GetMemory().GetRAM();
++  for (bool grew = true; grew;)
++  {
++    const u32 before = use.hardware.m_val;
++    for (std::size_t i = 0; i + 1 < ranges.size(); i += 2)
++    {
++      for (u32 pc = ranges[i]; pc < ranges[i + 1]; pc += 4)
++      {
++        const UGeckoInstruction inst{ReadRamU32BE(ram, pc & 0x01ffffff)};
++        const GekkoOPInfo* info = PPCTables::GetOpInfo(inst, pc);
++        if (info->flags & FL_OUT_D)
++          written[inst.RD] = true;
++        if (info->flags & FL_OUT_A)
++          written[inst.RA] = true;
++        const u32 page = inst.UIMM >> 8;
++        if (inst.OPCD == 15 && inst.RA == 0 && (page == 0xcc || page == 0xcd || page == 0xe0))
++          use.hardware[inst.RD] = true;
++        if ((inst.OPCD == 14 || inst.OPCD == 15) && inst.RA != 0 && use.hardware[inst.RA])
++          use.hardware[inst.RD] = true;  // addi, addis
++        if (inst.OPCD == 24 && use.hardware[inst.RS])
++          use.hardware[inst.RA] = true;  // ori
++        if (inst.OPCD == 31 && inst.SUBOP10 == 444 &&
++            (use.hardware[inst.RS] || use.hardware[inst.RB]))
++        {
++          use.hardware[inst.RA] = true;  // mr
++        }
++      }
++    }
++    grew = use.hardware.m_val != before;
++  }
++  for (u32 gpr = 3; gpr <= 10; ++gpr)
++    use.parameters[gpr] = !written[gpr];
++  return use;
++}
++
+ // The blocks of a function reachable from its entry through static
+ // successors inside `ranges` (at most max_blocks), as one fragment:
+ //   loop: pc = state.pc; for each block: if pc == start { body; pc = npc;
+@@ -16240,6 +16917,9 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     return 0;
+   };
+   const auto inside = [&](u32 pc) { return range_end(pc) != 0; };
++  const RegionGprUse gpr_use = FindRegionGprUse(system, ranges);
++  t_region_hardware_gprs = gpr_use.hardware;
++  t_region_parameter_gprs = gpr_use.parameters;
+   std::vector<FragmentBlock> blocks;
+   std::vector<u32> work{entry_pc};
+   std::unordered_set<u32> seen{entry_pc};
+@@ -16296,6 +16976,11 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     {
+       continue;
+     }
++    // Its own pointers to the hardware too, which the caller's code does not show.
++    const std::array<u32, 2> leaf_range{whole.start, whole.end};
++    const RegionGprUse leaf_use = FindRegionGprUse(system, leaf_range);
++    t_region_hardware_gprs = gpr_use.hardware | leaf_use.hardware;
++    t_region_parameter_gprs = gpr_use.parameters | leaf_use.parameters;
+     FragmentBlock leaf;
+     if (whole.end - whole.start > 4 &&
+         (!BuildFragmentBlock(system, whole.start, whole.end - 4, &leaf) ||
+@@ -16319,7 +17004,6 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+   auto& ppc = system.GetPPCState();
+   const auto base = reinterpret_cast<std::uintptr_t>(&ppc);
+   const u32 pc_offset = static_cast<u32>(reinterpret_cast<std::uintptr_t>(&ppc.pc) - base);
+-  const u32 npc_offset = static_cast<u32>(reinterpret_cast<std::uintptr_t>(&ppc.npc) - base);
+   const u32 downcount_offset =
+       static_cast<u32>(reinterpret_cast<std::uintptr_t>(&ppc.downcount) - base);
+   std::vector<u8>& code = out->code;
+@@ -16331,17 +17015,8 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+   // The dispatch pc, npc, downcount (0135) are the block locals' 56..58 (0141).
+   // 0142: returning (63); 0157: FP off (64); 0183: the MSR before a guarded mtmsr (65).
+   code.assign(WASM_BLOCK_LOCALS.begin(), WASM_BLOCK_LOCALS.end());
+-  // 0111: compares store CR fields without SO (EmitLazyCrStore): with XER.SO
+-  // set the fragment does not run (1, as a pc that is not an entry). The
+-  // dispatcher and region chaining refuse first; this covers a direct call.
+-  EmitLocalGet(code, 0);
+-  code.insert(code.end(), {0x2d, 0x00});  // i32.load8_u
+-  EmitU32Leb(code, static_cast<u32>(reinterpret_cast<std::uintptr_t>(&ppc.xer_so_ov) - base));
+-  EmitI32Const(code, 2);
+-  out->relocs.push_back({static_cast<u32>(code.size()) + 1, 4, 0});  // SO set: unlikely
+-  code.insert(code.end(), {0x71, 0x04, 0x40});  // i32.and; if
+-  EmitI32Const(code, 1);
+-  code.insert(code.end(), {0x0f, 0x0b});  // return; end
++  // 0111: compares store CR fields without SO (EmitLazyCrStore). A region is only entered with
++  // XER.SO clear, and the helper that runs an sc's handler stops it if that sets SO.
+   // Patch 0133: the loop's head finds the block of the pc with one br_table
+   // (or, when the blocks fill less than a quarter of their span, a compact
+   // chain of br_if at the head: a sparse table would cost wasm bytes and a
+@@ -16362,7 +17037,8 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+   // lays it out of line. A halt returns 2 where it happens: its helper wrote
+   // the state.
+   EmitLoadStateToLocal(code, pc_offset, WASM_FRAME_PC_LOCAL);
+-  EmitLoadStateToLocal(code, pc_offset, WASM_FRAME_NPC_LOCAL);
++  EmitLocalGet(code, WASM_FRAME_PC_LOCAL);
++  EmitLocalSet(code, WASM_FRAME_NPC_LOCAL);
+   EmitLoadStateToLocal(code, downcount_offset, WASM_FRAME_DOWNCOUNT_LOCAL);
+   // 0157: regions run with MSR.FP clear too (a thread that does not own the
+   // FPU runs so until its first FPU op traps). A block holding an FPU op
+@@ -16385,7 +17061,6 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+   }
+   const auto flush_frame = [&] {
+     EmitStoreLocalToState(code, WASM_FRAME_PC_LOCAL, pc_offset);
+-    EmitStoreLocalToState(code, WASM_FRAME_PC_LOCAL, npc_offset);
+     EmitStoreLocalToState(code, WASM_FRAME_DOWNCOUNT_LOCAL, downcount_offset);
+   };
+   // 0142: the call depth and the harness counters, in the state
+@@ -16412,9 +17087,14 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     EmitU32Leb(code, offset);
+   };
+   const auto depth_get = [&] { load_field(call_depth_offset); };
++  const bool profile_blocks =
++      (DolphinWebDisableMask() & DOLPHIN_WEB_DEBUG_REGION_BLOCK_PROFILE) != 0;
+   // Counters: 0 calls, 2 returns elsewhere, 4 past the cap, 5 depth reached
+   // (3, returns passed up to the CPU loop, is counted by TryRunRegion).
+-  const auto count = [&](u32 i) { add_field(call_stat_offset(i), 1); };
++  const auto count = [&](u32 i) {
++    if (profile_blocks)
++      add_field(call_stat_offset(i), 1);
++  };
+   const u32 n = static_cast<u32>(blocks.size());
+   u32 lowest = UINT32_MAX, highest = 0;
+   for (const auto& b : blocks)
+@@ -16429,8 +17109,6 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+   const bool verify_kept =
+       keep_gprs && (DolphinWebDisableMask() & DOLPHIN_WEB_DEBUG_REGION_VERIFY_KEPT_GPRS) != 0;
+   const u32 gpr_offset = static_cast<u32>(reinterpret_cast<std::uintptr_t>(&ppc.gpr[0]) - base);
+-  const bool profile_blocks =
+-      (DolphinWebDisableMask() & DOLPHIN_WEB_DEBUG_REGION_BLOCK_PROFILE) != 0;
+   // A block that a later one branches back to heads a loop up to loop_last, emitted as:
+   //   end $Ek  <k's GPR loads>  loop $Sk  block .. (labels of its other blocks)
+   //     pc is not k's: <dispatch among those blocks>
+@@ -16508,7 +17186,7 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     }
+   }
+   // Open labels, innermost last. The depth of a branch is found from here.
+-  enum class LabelKind { Exit, Head, Dispatch, Block, PastLoads, LoopEntry, Loop, If };
++  enum class LabelKind { Rare, Exit, Head, Dispatch, Block, PastLoads, LoopEntry, Loop, If };
+   struct Label
+   {
+     LabelKind kind;
+@@ -16629,6 +17307,7 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+   for (const auto& b : blocks)
+     if (b.start != entry_pc)
+       out->entries.push_back(b.start);
++  open(0x02, LabelKind::Rare);      // block $Rare: the side exits
+   open(0x02, LabelKind::Exit);      // block $X: the shared exit (0135)
+   open(0x03, LabelKind::Head);      // loop $L
+   open(0x02, LabelKind::Dispatch);  // block $D
+@@ -16676,6 +17355,14 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     code.push_back(0x0f);  // return
+     code.insert(code.end(), {0x0b, 0x0b});  // end $no; end (if)
+   }
++  if (const auto entry = entry_of(index_of.at(entry_pc)); entry && n > 1)
++  {
++    EmitLocalGet(code, WASM_FRAGMENT_PC_LOCAL);
++    EmitI32Const(code, entry_pc);
++    code.push_back(0x46);  // i32.eq
++    out->relocs.push_back({static_cast<u32>(code.size()), 4, 1});  // called: likely
++    branch(0x0d, entry->kind, entry->block);  // br_if
++  }
+   emit_dispatch(0, n - 1);
+   // A bl within the fragment is a jump, so its blr finds the continuation through the head.
+   const bool calls_within = std::any_of(blocks.begin(), blocks.end(), [&](const FragmentBlock& b) {
+@@ -16692,6 +17379,12 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     // loop past its loads.
+     const bool self_loop = b.split && b.split_taken == b.start && !heads_loop(k);
+     const u32 cut = keep_gprs ? b.prologue : 0;  // bytes of expr before $pk
++    // Not every edge sets them. V8 drops them where nothing reads them.
++    for (const u32 local : {WASM_FRAME_PC_LOCAL, WASM_FRAME_NPC_LOCAL})
++    {
++      EmitI32Const(code, b.start);
++      EmitLocalSet(code, local);
++    }
+     if (b.msr_guard)
+     {
+       load_msr();
+@@ -16719,10 +17412,22 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+     const auto emit_expr = [&](const FragmentBlock& x, u32 from) {
+       const u32 at = static_cast<u32>(code.size());
+       code.insert(code.end(), x.expr.begin() + from, x.expr.end());
++      const std::unordered_map<std::size_t, u32> nesting = BranchNesting(x.expr);
+       for (const auto& reloc : x.relocs)
+       {
+         label_missing = label_missing || reloc.offset < from;  // the loads have no relocs
+         const u32 offset = at + static_cast<u32>(reloc.offset) - from;
++        if (reloc.name == SIDE_EXIT)
++        {
++          // $Rare is the outermost label.
++          const auto depth = nesting.find(reloc.offset);
++          label_missing = label_missing || depth == nesting.end();
++          std::vector<u8> leb;
++          EmitPaddedU32Leb(leb, depth == nesting.end() ? 0 :
++                                    depth->second + static_cast<u32>(labels.size()) - 1);
++          std::copy(leb.begin(), leb.end(), code.begin() + offset);
++          continue;
++        }
+         if (reloc.name == WASM_HINT_LIKELY || reloc.name == WASM_HINT_UNLIKELY)
+         {
+           out->relocs.push_back({offset, 4, reloc.name == WASM_HINT_LIKELY ? 1u : 0u});
+@@ -16783,6 +17488,16 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       code.push_back(0x6b);  // i32.sub
+       EmitLocalSet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
+       const auto arm = [&](u32 target) {
++        const auto found = index_of.find(target);
++        if (found != index_of.end() && found->second > k && fp_allows(found->second))
++        {
++          if (const auto way = way_to(found->second);
++              way && (way->kind == LabelKind::PastLoads || way->kind == LabelKind::Block))
++          {
++            leave_by(*way);
++            return;
++          }
++        }
+         EmitI32Const(code, target);
+         EmitLocalSet(code, WASM_FRAME_PC_LOCAL);
+         EmitI32Const(code, target);
+@@ -16837,6 +17552,22 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+         close();  // end $S
+       return;
+     }
++    // A single successor further on in the fragment, as an arm above.
++    if (const auto next = keep_gprs ? index_of.find(b.static_next) : index_of.end();
++        !b.msr_guard && !b.exits && !b.call && next != index_of.end() && next->second > k &&
++        fp_allows(next->second))
++    {
++      if (const auto way = way_to(next->second);
++          way && (way->kind == LabelKind::PastLoads || way->kind == LabelKind::Block))
++      {
++        EmitLocalGet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++        EmitI32Const(code, b.cycles);
++        code.push_back(0x6b);  // i32.sub
++        EmitLocalSet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++        leave_by(*way);
++        return;
++      }
++    }
+     // pc = npc; downcount -= cycles; out of cycles: the shared exit (locals,
+     // 0135).
+     EmitLocalGet(code, WASM_FRAME_NPC_LOCAL);
+@@ -16948,6 +17679,8 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       // its code may have changed. A new way to leave a block must keep it.
+       flush_frame();
+       depth_get();
++      code.push_back(0x22);  // local.tee
++      EmitU32Leb(code, WASM_FRAME_DEPTH_LOCAL);
+       EmitI32Const(code, REGION_CALL_DEPTH);
+       code.push_back(0x4f);  // i32.ge_u
+       out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // at the cap: unlikely
+@@ -16959,22 +17692,30 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       else
+         reloc_site(1, b.call_target);
+       code.push_back(0x0b);  // end
+-      add_field(call_depth_offset, 1);
+-      // Harness counters (region_call_stats_on): calls, depth reached.
+-      load_field(call_stats_on_offset);
+-      out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // counting: unlikely
+-      code.insert(code.end(), {0x04, 0x40});  // if
+-      count(0);
+       EmitLocalGet(code, 0);
+-      depth_get();
+-      load_field(call_stat_offset(5));
+-      depth_get();
+-      load_field(call_stat_offset(5));
+-      code.push_back(0x4b);  // i32.gt_u
+-      code.push_back(0x1b);  // select: the larger
+-      code.insert(code.end(), {0x36, 0x02});
+-      EmitU32Leb(code, call_stat_offset(5));
+-      code.push_back(0x0b);  // end
++      EmitLocalGet(code, WASM_FRAME_DEPTH_LOCAL);
++      EmitI32Const(code, 1);
++      code.push_back(0x6a);  // i32.add
++      code.insert(code.end(), {0x36, 0x02});  // i32.store
++      EmitU32Leb(code, call_depth_offset);
++      // Harness counters (region_call_stats_on): calls, depth reached.
++      if (profile_blocks)
++      {
++        load_field(call_stats_on_offset);
++        out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // counting: unlikely
++        code.insert(code.end(), {0x04, 0x40});  // if
++        count(0);
++        EmitLocalGet(code, 0);
++        depth_get();
++        load_field(call_stat_offset(5));
++        depth_get();
++        load_field(call_stat_offset(5));
++        code.push_back(0x4b);  // i32.gt_u
++        code.push_back(0x1b);  // select: the larger
++        code.insert(code.end(), {0x36, 0x02});
++        EmitU32Leb(code, call_stat_offset(5));
++        code.push_back(0x0b);  // end
++      }
+       EmitLocalGet(code, 0);
+       code.push_back(0x10);  // call
+       if (b.call_computed)
+@@ -16982,25 +17723,24 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+       else
+         out->relocs.push_back({static_cast<u32>(code.size()), 5, b.call_target});
+       EmitPaddedU32Leb(code, 0);
+-      add_field(call_depth_offset, -1);
+-      code.push_back(0x22);  // local.tee
++      code.push_back(0x21);  // local.set
+       EmitU32Leb(code, 3);
+-      EmitI32Const(code, 3);
+-      code.push_back(0x47);  // i32.ne
+-      out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // not a return: unlikely
+-      code.insert(code.end(), {0x04, 0x40});  // if
++      EmitStoreLocalToState(code, WASM_FRAME_DEPTH_LOCAL, call_depth_offset);
+       EmitLocalGet(code, 3);
+-      code.insert(code.end(), {0x0f, 0x0b});  // return; end
+-      EmitLocalGet(code, 0);
+-      code.insert(code.end(), {0x28, 0x02});  // i32.load state.pc
+-      EmitU32Leb(code, pc_offset);
+       EmitI32Const(code, b.call_return);
+       code.push_back(0x47);  // i32.ne
+-      out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // elsewhere: unlikely
++      out->relocs.push_back({static_cast<u32>(code.size()), 4, 0});  // not back here: unlikely
+       code.insert(code.end(), {0x04, 0x40});  // if
+-      count(2);
+-      EmitI32Const(code, 3);
+-      code.insert(code.end(), {0x0f, 0x0b});  // return 3; end
++      if (profile_blocks)
++      {
++        EmitLocalGet(code, 3);
++        EmitI32Const(code, REGION_LAST_CODE);
++        code.insert(code.end(), {0x4b, 0x04, 0x40});  // i32.gt_u; if
++        count(2);
++        code.push_back(0x0b);
++      }
++      EmitLocalGet(code, 3);
++      code.insert(code.end(), {0x0f, 0x0b});  // return; end
+       // Back at the continuation: the frame from the state the callee left.
+       EmitI32Const(code, b.call_return);
+       EmitLocalSet(code, WASM_FRAME_PC_LOCAL);
+@@ -17053,8 +17793,8 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+         out->relocs.push_back({static_cast<u32>(code.size()), 4, 1});  // under a call: likely
+         code.insert(code.end(), {0x04, 0x40});  // if
+         flush_frame();
+-        EmitI32Const(code, 3);
+-        code.insert(code.end(), {0x0f, 0x0b});  // return 3; end
++        EmitLocalGet(code, WASM_FRAME_PC_LOCAL);
++        code.insert(code.end(), {0x0f, 0x0b});  // return pc; end
+       }
+       // 0142: a taken bclr marks its way to the head as a guest return (a
+       // conditional one is taken when pc is not its fall-through).
+@@ -17119,13 +17859,32 @@ bool BuildRegionFragment(Core::System& system, u32 entry_pc, std::span<const u32
+   code.push_back(0x47);  // i32.ne
+   code.push_back(0x71);  // i32.and
+   code.insert(code.end(), {0x04, 0x40});  // if
+-  EmitI32Const(code, 3);
+-  code.insert(code.end(), {0x0f, 0x0b});  // return 3; end
++  EmitLocalGet(code, WASM_FRAME_PC_LOCAL);
++  code.insert(code.end(), {0x0f, 0x0b});  // return pc; end
+   EmitLocalGet(code, 0);
+   reloc_site(2, 0);
+   code.insert(code.end(), {0x0b, 0x0b});  // end $L; end $X: the shared exit
+   flush_frame();
+   EmitI32Const(code, 0);
++  code.insert(code.end(), {0x0f, 0x0b});  // return; end $Rare
++  // At the op of the side exit (WASM_SIDE_EXIT_LOCAL). It gives 1, as a pc that is no entry: the
++  // core runs a block there, even where that op starts one of the region.
++  EmitLocalGet(code, 0);
++  EmitLocalGet(code, WASM_SIDE_EXIT_LOCAL);
++  EmitI32Const(code, SIDE_EXIT_CYCLE_BITS);
++  code.push_back(0x76);  // i32.shr_u
++  EmitI32Const(code, 2);
++  code.push_back(0x74);  // i32.shl
++  EmitI32Const(code, 0x80000000);
++  code.insert(code.end(), {0x72, 0x36, 0x02});  // i32.or; i32.store
++  EmitU32Leb(code, pc_offset);
++  EmitLocalGet(code, 0);
++  EmitLocalGet(code, WASM_FRAME_DOWNCOUNT_LOCAL);
++  EmitLocalGet(code, WASM_SIDE_EXIT_LOCAL);
++  EmitI32Const(code, (1u << SIDE_EXIT_CYCLE_BITS) - 1);
++  code.insert(code.end(), {0x71, 0x6b, 0x36, 0x02});  // i32.and; i32.sub; i32.store
++  EmitU32Leb(code, downcount_offset);
++  EmitI32Const(code, 1);
+   code.push_back(0x0b);  // end
+   return true;
+ }
+@@ -17206,7 +17965,7 @@ namespace
+ // call imports are gone (a bl to those addresses is an ordinary call).
+ // 38-51: the fork's translator changes (direct branches, GPRs in locals across blocks,
+ // wasm loops, inline leaves, MEM2, gather pipe and system ops in regions).
+-constexpr u32 AOT_COMPILER_VERSION = 52;
++constexpr u32 AOT_COMPILER_VERSION = 53;
+ constexpr u32 AOT_MAX_FRAGMENT_BYTES = 1u << 20;
+ thread_local std::vector<u32> t_aot_out;
+ u8* s_aot_ram = nullptr;
+@@ -17583,17 +18342,18 @@ extern "C" EMSCRIPTEN_KEEPALIVE int DolphinWeb_AotRunRegionForTest(int handle)
+   auto& ppc = system.GetPPCState();
+   // 0121: as TryRunRegion, no region where its code's guards do not hold
+   // (4: refused by the mode, the CPU loop runs blocks there).
+-  if (!RegionGuardsHold(ppc))
++  if (!RegionGuardsHold(ppc) || (ppc.xer_so_ov & 2) != 0)
+     return 4;
+   ppc.region_call_depth = 0;  // 0142: as TryRunRegion
+   const int code = DolphinWeb_CachedInterpreterRunWasmBlockForTest(
+       handle, static_cast<int>(reinterpret_cast<std::uintptr_t>(&ppc)));
+-  // 0142: a guest return passed up past every wasm call (3) is "continue at
+-  // state.pc", as TryRunRegion takes it.
+-  if (code == 3)
+-    return 0;
+   if (code != 2)
+-    return code;
++  {
++    ppc.npc = ppc.pc;
++    // 0142: a guest return passed up past every wasm call is "continue at state.pc", as
++    // TryRunRegion takes it.
++    return static_cast<u32>(code) > REGION_LAST_CODE ? 0 : code;
++  }
+   // A helper that stopped the region has taken its exception (translation
+   // off in the handler); others still pending wait, as in the interpreter.
+   if (ppc.msr.IR && ppc.Exceptions)
+diff --git a/Source/Core/Core/PowerPC/PowerPC.h b/Source/Core/Core/PowerPC/PowerPC.h
+--- a/Source/Core/Core/PowerPC/PowerPC.h
++++ b/Source/Core/Core/PowerPC/PowerPC.h
+@@ -113,6 +113,25 @@ struct PairedSingle
+ // Paired single must be standard layout in order for offsetof to work, which is used by the JITs
+ static_assert(std::is_standard_layout<PairedSingle>(), "PairedSingle must be standard layout");
+ 
++// v128 constants of the FP checks in the JIT's code (PowerPCState::jit_constants).
++//
++// A single-precision result, still a double, is masked with (Madd)ResultBits, gets ResultBias
++// added and is compared with ResultLimit, all per 32-bit word: a high word above the limit is
++// a value outside the normal singles, a low word above it a tie between two singles.
++enum class JitConstant : u32
++{
++  ResultBits,
++  MaddResultBits,
++  ResultBias,
++  ResultLimit,
++  FrcLowBits,      // those that Force25Bit rounds
++  FrcLowBitsPs0,
++  SwapWords,   // the bytes of each word reversed
++  SwapDouble,  // the bytes of each double reversed
++  SingleDenormalBias,  // (bits << 1) + the bias is below the limit only in a denormal
++  SingleDenormalLimit,
++};
++
+ // This contains the entire state of the emulated PowerPC "Gekko" CPU.
+ //
+ // To minimize code size on x86, we want as much useful stuff in the first 256 bytes as possible.
+@@ -127,6 +146,9 @@ static_assert(std::is_standard_layout<PairedSingle>(), "PairedSingle must be sta
+ // Unfortunately not all of those fit in 520 bytes, but we can fit most of ps and all of the rest.
+ struct PowerPCState
+ {
++  // First, so that the JIT reaches all of them with an 8-bit offset.
++  u32 gpr[32]{};  // General purpose registers. r1 = stack pointer.
++
+   u32 pc = 0;  // program counter
+   u32 npc = 0;
+ 
+@@ -137,8 +159,6 @@ struct PowerPCState
+   u8* gather_pipe_ptr = nullptr;
+   u8* gather_pipe_base_ptr = nullptr;
+ 
+-  u32 gpr[32]{};  // General purpose registers. r1 = stack pointer.
+-
+ #ifndef _M_X86_64
+   // The paired singles are strange : PS0 is stored in the full 64 bits of each FPR
+   // but ps calculations are only done in 32-bit precision, and PS1 is only 32 bits.
+@@ -209,16 +229,31 @@ struct PowerPCState
+   u32 region_call_stats_on = 0;
+   std::array<u32, 6> region_call_stats{};
+ 
+-  // Region chaining cache, read by the region modules. `handle` is the table index to
+-  // tail-call for `pc` while `epoch` is current. Zeroed links match nothing.
++  // Read by the JIT's FP code at a JitConstant's index.
++  alignas(16) std::array<std::array<u32, 4>, 10> jit_constants{{
++      {0, 0x7fffffff, 0, 0x7fffffff},
++      {0x1fffffff, 0x7fffffff, 0x1fffffff, 0x7fffffff},
++      {0x6fffffff, 0x47efffff, 0x6fffffff, 0x47efffff},
++      {0x7ffffffe, 0x8fdffffd, 0x7ffffffe, 0x8fdffffd},
++      {0x0fffffff, 0, 0x0fffffff, 0},
++      {0x0fffffff, 0, 0, 0},
++      {0x00010203, 0x04050607, 0x08090a0b, 0x0c0d0e0f},
++      {0x04050607, 0x00010203, 0x0c0d0e0f, 0x08090a0b},
++      {0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff},
++      {~0x7f000000u, ~0x7f000000u, ~0x7f000000u, ~0x7f000000u},
++  }};
++
++  // Region chaining cache, read by the region modules, the slot of a pc being
++  // (pc >> 2) % REGION_LINKS. `handle` is the table index to tail-call for the pc in `key`,
++  // which holds the epoch it is good for in the bits that the slot gives. The epoch is never
++  // 0, so zeroed links match nothing.
+   struct RegionLink
+   {
+-    u32 tag = 0;
++    u32 key = 0;
+     s32 handle = 0;
+-    u32 epoch = 0;
+-    u32 unused = 0;
+   };
+   static constexpr u32 REGION_LINKS = 32768;
++  static constexpr u32 REGION_LINK_EPOCH_MASK = REGION_LINKS * 4 - 1;
+   static constexpr u32 REGION_LINKS_OFF = 0;
+   u32 region_link_epoch = REGION_LINKS_OFF;
+   std::array<RegionLink, REGION_LINKS> region_links{};

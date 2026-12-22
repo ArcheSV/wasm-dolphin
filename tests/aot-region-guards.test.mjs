@@ -48,6 +48,9 @@ function region() {
 
 function run(regionAt, msr) {
   const state = randomState(makeRng(0x121));
+  // Operands (1.5) and FPSCR a region takes: it would leave at its first op otherwise.
+  for (const fpr of [2, 3]) state.set([0, 0x3ff80000, 0, 0x3ff80000], 48 + 4 * fpr);
+  state[36] = 0;
   state[MSR] = msr;
   state[33] = 0; // XER clear (0111 refuses SO)
   const baseline = core.ram().slice();

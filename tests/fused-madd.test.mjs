@@ -142,7 +142,7 @@ for (const [label, fused] of MODES) {
       assert.equal(aot.module._DolphinWeb_FusedMadd(), fused ? 1 : 0, "the core reads its mode back");
       const r = makeRng(fused ? 0x4ead : 0x4eac);
       let ran = 0, withMadd = 0;
-      for (let k = 0; k < 120; k++) {
+      for (let k = 0; k < 200; k++) {
         const state = randomState(r);
         state[33] = 0; // XER: SO refuses the entry (0111)
         state[36] = 0;

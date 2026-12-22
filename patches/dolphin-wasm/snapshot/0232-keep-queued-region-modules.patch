@@ -1,0 +1,70 @@
+diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+--- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
++++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
+@@ -9897,8 +9897,7 @@ public:
+   HeldRegionBytes(HeldRegionBytes&& other) noexcept : m_size(std::exchange(other.m_size, 0)) {}
+   HeldRegionBytes& operator=(HeldRegionBytes&& other) noexcept
+   {
+-    s_region_held_bytes.fetch_sub(m_size, std::memory_order_relaxed);
+-    m_size = std::exchange(other.m_size, 0);
++    std::swap(m_size, other.m_size);
+     return *this;
+   }
+   ~HeldRegionBytes() { s_region_held_bytes.fetch_sub(m_size, std::memory_order_relaxed); }
+@@ -11272,28 +11271,7 @@ void DolphinWeb_InvalidateRegions(u32 address, u32 size, bool forced)
+   // MEM1 offsets: the 0x8 and 0xC views and DMA (physical) addresses meet.
+   const u64 begin = address & 0x01ffffff;
+   const u64 end = size >= 0x01800000 ? u64{0x01800000} : begin + size;
+-  // A region still waiting for its module whose code was rewritten: dropped
+-  // now (it would be refused at install by its hashes anyway).
+-  for (std::size_t w = 0; w < s_region_waiting.size();)
+-  {
+-    const auto& ranges = s_region_waiting[w].ranges;
+-    bool hit = false;
+-    for (std::size_t i = 0; !hit && i + 1 < ranges.size(); i += 2)
+-    {
+-      const u64 start = ranges[i] & 0x01ffffff;
+-      hit = start < end && begin < start + (ranges[i + 1] - ranges[i]);
+-    }
+-    if (hit)
+-    {
+-      s_region_waiting[w] = std::move(s_region_waiting.back());
+-      s_region_waiting.pop_back();
+-      s_region_stats.regions_dropped += 1;
+-    }
+-    else
+-    {
+-      ++w;
+-    }
+-  }
++  // One still waiting is checked against its hashes when it installs.
+   if (s_region_at.empty())
+     return;
+   bool covered = false;
+@@ -11975,15 +11953,14 @@ void CachedInterpreter::Run()
+     }
+ #ifdef __EMSCRIPTEN__
+     // Patch 0121: code emitted for the other FPRF mode (a game's INI loaded,
+-    // a setting changed) is dropped, blocks and regions alike. Installs and retried
+-    // compiles of this slice (above) used the old mode: the flush drops them too;
+-    // a mode changes only when a game's INI loads, at boot.
++    // a setting changed) is dropped. So are the regions of that mode, when they
++    // next install or run: the mode is in their layout hash. The modules of the
++    // new one, which may be queued already, stay.
+     if (const bool fprf = PowerPC::g_fprf_emulation.load(std::memory_order_relaxed);
+         fprf != s_emitted_fprf)
+     {
+       s_emitted_fprf = fprf;
+       ClearCache();
+-      ForgetAllRegions();
+     }
+     // 0129: the same for the relaxed_madd mode (set once, before the boot).
+     if (const bool fused = s_fused_madd.load(std::memory_order_relaxed);
+@@ -11991,7 +11968,6 @@ void CachedInterpreter::Run()
+     {
+       s_emitted_fused_madd = fused;
+       ClearCache();
+-      ForgetAllRegions();
+     }
+ #endif
+     // Start new timing slice

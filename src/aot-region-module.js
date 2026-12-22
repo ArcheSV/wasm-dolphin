@@ -19,16 +19,16 @@
 //            "heap"     a 5-byte padded LEB holding the host address of the
 //                       emulated RAM or L1 (`name`, one of REGION_HEAP_NAMES):
 //                       the immediate of an i32.const (`form` "const", signed
-//                       LEB, the base itself; what the core emits) or,
-//                       reserved for x64 and never emitted today, the memarg
-//                       offset of an access ("offset", unsigned, base + byte
-//                       offset). Left as is, listed in the module's
-//                       "region-heap" section, so a module can be patched for
-//                       another heap (patch 0084)
+//                       LEB, the base itself) or the memarg offset of an
+//                       access ("offset", unsigned, base + byte offset). Left
+//                       as is, listed in the module's "region-heap" section,
+//                       so a module can be patched for another heap (patch
+//                       0084)
 //
 // Module: imports env.memory (shared) and the helpers used, exports one
-// function `f` = the dispatcher: (state) -> 0 continue at state.pc, 1 state.pc
-// is not an entry of the region (nothing ran), 2 stopped. The dispatcher
+// function `f` = the dispatcher: (state) -> 0 continue at state.pc, 1 the core
+// must run a block at state.pc (not an entry of the region, or an op it left
+// at), 2 stopped, any other value a guest return to that pc. The dispatcher
 // searches state.pc over the declared entries only, so a fragment is never
 // entered on a PC it did not declare.
 //
@@ -44,7 +44,7 @@
 export const REGION_HEAP_NAMES = Object.freeze(["ram_base", "l1_base"]);
 
 const TYPE_STATE = 0; // (i32) -> i32: dispatcher, stub, fragments
-const OP = { localGet: 0x20, localSet: 0x21, localTee: 0x22, call: 0x10, i32Load: 0x28, i32Const: 0x41, i32Eqz: 0x45, i32Eq: 0x46, i32LtU: 0x49, i32Add: 0x6a, i32And: 0x71, i32Or: 0x72, i32Mul: 0x6c, i32Shl: 0x74, i32ShrU: 0x76, block: 0x02, if: 0x04, brIf: 0x0d, brTable: 0x0e, end: 0x0b, return: 0x0f, returnCall: 0x12, returnCallIndirect: 0x13 };
+const OP = { localGet: 0x20, localSet: 0x21, localTee: 0x22, call: 0x10, i32Load: 0x28, i32Const: 0x41, i32Eqz: 0x45, i32Eq: 0x46, i32LtU: 0x49, i32Add: 0x6a, i32And: 0x71, i32Or: 0x72, i32Xor: 0x73, i32Mul: 0x6c, i32Shl: 0x74, i32ShrU: 0x76, block: 0x02, if: 0x04, brIf: 0x0d, brTable: 0x0e, end: 0x0b, return: 0x0f, returnCall: 0x12, returnCallIndirect: 0x13 };
 const VAL = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c };
 
 function uleb(out, v) {
@@ -344,10 +344,13 @@ export function regionModuleEntries(module) {
   return Array.from(new Uint32Array(section.slice(0)));
 }
 
-// The core's links: { tag, handle, epoch } at slot (pc >>> 2) & (count - 1), tagged pc | 1
-// so a zeroed slot matches nothing. Valid at the current epoch with the regions' MSR and flags.
-const LINK_BYTES = 16, LINK_TAG = 0, LINK_HANDLE = 4, LINK_EPOCH = 8;
-const LINK_FIELDS = ["linksOffset", "count", "epochOffset", "msrOffset", "msrSet", "flagsOffset", "flagsClear"];
+// The core's links, { key, handle } at slot (pc >>> 2) & (count - 1): the key is the pc with the
+// epoch in place of the bits that give the slot, so that a zeroed slot matches nothing. The mode
+// needs no test: region code only runs in the regions' mode and leaves for the core when it
+// changes.
+const LINK_BYTES = 8, LINK_KEY = 0, LINK_HANDLE = 4;
+const LINK_FIELDS = ["linksOffset", "count", "epochOffset"];
+const linkSlotMask = (link) => link.count * 4 - 1;
 
 function checkLinkLayout(link) {
   for (const field of LINK_FIELDS) {
@@ -362,19 +365,12 @@ function loadField(out, base, offset) {
   uleb(out, offset);
 }
 
-// Wasm stack: [pc | 1, tag] -> []. Tail-calls a valid link; returns its `if` offset for the hint.
+// Wasm stack: [the pc's bits above the slot] -> []. Tail-calls a valid link; returns its `if`
+// offset for the hint.
 function followLink(out, link, linkBase, linkOffset) {
-  out.push(OP.i32Eq);
-  loadField(out, linkBase, linkOffset + LINK_EPOCH);
+  loadField(out, linkBase, linkOffset + LINK_KEY);
   loadField(out, 0, link.epochOffset);
-  out.push(OP.i32Eq, OP.i32And);
-  loadField(out, 0, link.msrOffset);
-  out.push(OP.i32Const); sleb(out, link.msrSet);
-  out.push(OP.i32And, OP.i32Const); sleb(out, link.msrSet);
-  out.push(OP.i32Eq, OP.i32And);
-  loadField(out, 0, link.flagsOffset);
-  out.push(OP.i32Const); sleb(out, link.flagsClear);
-  out.push(OP.i32And, OP.i32Eqz, OP.i32And);
+  out.push(OP.i32Xor, OP.i32Eq);
   const ifAt = out.length;
   out.push(OP.if, 0x40, OP.localGet, 0);
   loadField(out, linkBase, linkOffset + LINK_HANDLE);
@@ -386,8 +382,7 @@ function followLink(out, link, linkBase, linkOffset) {
 function linkStubBody(link, targetPc, exitStub) {
   const slot = link.linksOffset + LINK_BYTES * ((targetPc >>> 2) & (link.count - 1));
   const out = [0x00, OP.i32Const];
-  sleb(out, targetPc | 1);
-  loadField(out, 0, slot + LINK_TAG);
+  sleb(out, targetPc & ~linkSlotMask(link));
   const ifAt = followLink(out, link, 0, slot);
   out.push(OP.localGet, 0, OP.returnCall); uleb(out, exitStub);
   out.push(OP.end);
@@ -399,10 +394,10 @@ function linkStubBody(link, targetPc, exitStub) {
 function linkDispatchBody(link, pcOffset, exitStub) {
   const out = [0x01, 0x02, VAL.i32];
   loadField(out, 0, pcOffset);
-  out.push(OP.localTee, 1, OP.i32Const, 0x02, OP.i32ShrU, OP.i32Const); sleb(out, link.count - 1);
-  out.push(OP.i32And, OP.i32Const, 0x04, OP.i32Shl, OP.localGet, 0, OP.i32Add, OP.localSet, 2);
-  out.push(OP.localGet, 1, OP.i32Const, 0x01, OP.i32Or);
-  loadField(out, 2, link.linksOffset + LINK_TAG);
+  out.push(OP.localTee, 1, OP.i32Const); sleb(out, linkSlotMask(link));
+  out.push(OP.i32And, OP.i32Const, 0x01, OP.i32Shl, OP.localGet, 0, OP.i32Add, OP.localSet, 2);
+  out.push(OP.localGet, 1, OP.i32Const); sleb(out, ~linkSlotMask(link));
+  out.push(OP.i32And);
   const ifAt = followLink(out, link, 2, link.linksOffset);
   out.push(OP.localGet, 0, OP.returnCall); uleb(out, exitStub);
   out.push(OP.end);
@@ -820,7 +815,7 @@ export function groupRegions(module, order, { maxFunctions = 100 } = {}) {
 // search is assembled again.
 export const REGION_DISPATCH = 2;
 // Version of the link stubs, part of the cache key of modules that have them.
-export const REGION_LINK = 1;
+export const REGION_LINK = 2; // 2: the epoch in the key, no mode test
 export const REGION_FORMATION = 7; // 3: frontier by nearest held entry, module budget by water-filling; 4: a continuation stops at blocks already held; 5: the plan's extra entries seed the frontier; 6: continuations when the frontier is not empty, the first fragment uncapped; 7: that only when the code it leads to loops
 // functionCap: the wasm function body cap the fragments were formed under
 // (JSC, REGION_JSC_FUNCTION_CAP); in the key only when there is one, so the

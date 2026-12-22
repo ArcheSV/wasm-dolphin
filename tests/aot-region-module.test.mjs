@@ -275,9 +275,11 @@ test("aot region: chained modules are keyed region-v2, the others region-v1", as
   assert.equal(chained.slice(10), (await regionModuleKey(members, parts)).slice(10), "same members, same hash");
 });
 
-const LINK = { linksOffset: 256, count: 64, epochOffset: 16, msrOffset: 20, msrSet: 0x30, flagsOffset: 24, flagsClear: 4 };
-const MSR_ON = 0x8030;
+const LINK = { linksOffset: 256, count: 64, epochOffset: 16 };
 const EPOCH = 5;
+
+// The epoch in place of the bits of the pc that give the slot.
+const linkKey = (pc) => (pc & -(4 * LINK.count)) | EPOCH;
 
 // region_chain stands in for the core's RegionChainNext: it fills the link of each pc in `owner`.
 async function linkedRegions() {
@@ -286,13 +288,13 @@ async function linkedRegions() {
   const u32 = new Uint32Array(memory.buffer);
   const table = new WebAssembly.Table({ element: "anyfunc", initial: 3 });
   const owner = new Map([[0x1000, 1], [0x1004, 1], [0x1008, 1], [0x2000, 2]]);
-  const linkAt = (pc) => (STATE + LINK.linksOffset + 16 * ((pc >>> 2) & (LINK.count - 1))) / 4;
+  const linkAt = (pc) => (STATE + LINK.linksOffset + 8 * ((pc >>> 2) & (LINK.count - 1))) / 4;
   const asked = [];
   const region_chain = (state) => {
     const pc = u32[(state + PC) / 4];
     asked.push(pc);
     const handle = owner.get(pc) ?? 0;
-    if (handle) u32.set([pc | 1, handle, EPOCH], linkAt(pc));
+    if (handle) u32.set([linkKey(pc), handle], linkAt(pc));
     return handle;
   };
   const opts = { helpers: HELPERS, pcOffset: PC, memoryPages: 1, chain: true, link: LINK };
@@ -304,8 +306,6 @@ async function linkedRegions() {
     asked.length = 0;
     r1.set(COUNT, 0);
     r1.set(LINK.epochOffset, EPOCH);
-    r1.set(LINK.msrOffset, MSR_ON);
-    r1.set(LINK.flagsOffset, 3);
     assert.equal(r1.run(0x1000), 0);
     assert.equal(r1.word(COUNT), 111, "A, B, then A's second block");
     assert.equal(r1.word(PC), 0x80009000);
@@ -321,7 +321,7 @@ test("aot region: a link that holds is followed without asking the core", async 
   assert.deepEqual(run(), [0x80009000], "the two links the core filled are followed");
 });
 
-test("aot region: a link is not followed once the epoch moved, the mode changed or its slot holds another pc", async () => {
+test("aot region: a link is not followed once the epoch moved or its slot holds another pc", async () => {
   const { r1, u32, linkAt, run, asked } = await linkedRegions();
   run();
   asked.length = 0;
@@ -330,16 +330,7 @@ test("aot region: a link is not followed once the epoch moved, the mode changed 
   assert.equal(r1.run(0x1000), 0);
   assert.deepEqual(asked, [0x2000, 0x1004, 0x80009000], "another epoch: every exit asks");
   assert.equal(r1.word(COUNT), 111);
-  for (const [what, msr, flags] of [["performance monitor", MSR_ON, 3 | 4], ["data translation off", MSR_ON & ~0x10, 3], ["instruction translation off", MSR_ON & ~0x20, 3]]) {
-    asked.length = 0;
-    r1.set(COUNT, 0);
-    r1.set(LINK.epochOffset, EPOCH);
-    r1.set(LINK.msrOffset, msr);
-    r1.set(LINK.flagsOffset, flags);
-    assert.equal(r1.run(0x1000), 0);
-    assert.deepEqual(asked, [0x2000, 0x1004, 0x80009000], `${what}: every exit asks`);
-  }
-  u32.set([(0x2000 + 4 * LINK.count) | 1, 1, EPOCH], linkAt(0x2000));
+  u32.set([linkKey(0x2000 + 4 * LINK.count), 1], linkAt(0x2000));
   assert.deepEqual(run(), [0x2000, 0x80009000], "a slot holding another pc is a miss, filled again");
   assert.deepEqual(run(), [0x80009000]);
 });
@@ -355,12 +346,12 @@ test("aot region: a computed target in the module itself takes its link too, and
     const pc = u32[(state + PC) / 4];
     asked.push(pc);
     if (!vouch || pc !== 0x1004) return 0;
-    u32.set([pc | 1, 1, EPOCH], (STATE + LINK.linksOffset + 16 * ((pc >>> 2) & (LINK.count - 1))) / 4);
+    u32.set([linkKey(pc), 1], (STATE + LINK.linksOffset + 8 * ((pc >>> 2) & (LINK.count - 1))) / 4);
     return 1;
   };
   const r = await instantiate(assembleRegion(program(), { helpers: HELPERS, pcOffset: PC, memoryPages: 1, chain: true, link: LINK }), { memory, chain: { region_chain, table } });
   table.set(1, r.f);
-  const start = () => { asked.length = 0; r.set(COUNT, 0); r.set(LINK.epochOffset, EPOCH); r.set(LINK.msrOffset, MSR_ON); r.set(LINK.flagsOffset, 3); return r.run(0x1000); };
+  const start = () => { asked.length = 0; r.set(COUNT, 0); r.set(LINK.epochOffset, EPOCH); return r.run(0x1000); };
   assert.equal(start(), 0, "the core refuses: back to its dispatcher");
   assert.deepEqual([r.word(COUNT), r.word(PC), asked], [11, 0x1004, [0x1004]], "A's first block and B ran; state.pc is the target");
   vouch = true;

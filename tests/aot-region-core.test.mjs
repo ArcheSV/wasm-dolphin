@@ -211,8 +211,7 @@ test("a translated lwz carries the rotate byte swap (0126)", { skip: skip || (co
 });
 
 // 0131: region code marks its `if`s whose outcome it knows. A lwz's RAM fast
-// path is likely; the SO guard at entry and the downcount running out are
-// not (its slow path calls the read helper without a halt check). Every hint
+// path is likely; the downcount running out is not. Every hint
 // lands on an `if`, and the assembled module carries them as a
 // metadata.code.branch_hint section.
 test("a translated lwz carries branch hints on its ifs, and the module a branch_hint section (0131)", { skip: skip || (compilerVersion() < 23 && "core before 0131 (compiler version < 23)") }, () => {
@@ -224,7 +223,7 @@ test("a translated lwz carries branch hints on its ifs, and the module a branch_
   const hints = fragment.relocs.filter((r) => r.kind === "hint");
   for (const h of hints) assert.ok([0x04, 0x0d].includes(fragment.code[h.offset]), `the hint at ${h.offset} is on an if or a br_if (0135: the downcount check)`);
   assert.ok(hints.some((h) => h.likely), "the RAM fast path is likely");
-  assert.ok(hints.filter((h) => !h.likely).length >= 2, "SO guard and downcount unlikely");
+  assert.ok(hints.some((h) => !h.likely), "running out of downcount is unlikely");
   const { bytes, hintsDropped } = assembleRegion([fragment], { helpers: HELPER_SIGNATURES, pcOffset: core.pcOffset, memoryPages: core.memoryPages });
   assert.equal(hintsDropped, 0, "no hint of the core falls off an `if`");
   assert.deepEqual(checkBranchHintSection(bytes).errors, [], "a branch_hint section V8 keeps");

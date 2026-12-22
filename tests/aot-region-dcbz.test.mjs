@@ -56,7 +56,8 @@ test("a block starting with dcbz is translated into a region; dcbz_l is not", { 
 
 for (const [name, base, offset] of CASES) {
   test(`dcbz in a region, ${name}: the interpreter's registers, RAM and cycles`, { skip }, () => {
-    const fragment = translate(PROGRAM);
+    // An op ahead: a region that leaves at its first op does not count as run.
+    const fragment = translate([addi(5, 5, 1), ...PROGRAM]);
     assert.ok(fragment);
     const { bytes } = assembleRegion([fragment], { helpers: HELPER_SIGNATURES, pcOffset: core.pcOffset, memoryPages: core.memoryPages });
     const handle = core.compile(bytes);

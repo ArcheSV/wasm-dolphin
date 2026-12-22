@@ -13,8 +13,9 @@ the P4 section of the plan; this note is how the translator meets it.
 | value | meaning |
 | --- | --- |
 | 0 | continue at `state.pc`: state flushed, downcount accounted |
-| 1 | `state.pc` is not an entry of the region: nothing executed |
+| 1 | the core runs a block at `state.pc`: it is not an entry, or the region left at an op whose rare arm it does not carry (a side exit; state flushed, cycles up to that op accounted) |
 | 2 | halted: exception vectored, helper stop, invalidation |
+| other | a guest return to that pc, which the calling fragment compares with its continuation |
 
 Shape:
 

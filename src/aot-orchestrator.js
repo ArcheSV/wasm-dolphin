@@ -373,14 +373,14 @@ export function parseHelperSignature(text) {
 }
 
 // Null when the core has no _DolphinWeb_RegionLinkLayout or reports an unknown layout version.
-const LINK_LAYOUT_VERSION = 1;
+const LINK_LAYOUT_VERSION = 2;
 export function coreLinkLayout(m) {
   if (typeof m?._DolphinWeb_RegionLinkLayout !== "function") return null;
-  const p = m._malloc(32);
+  const p = m._malloc(16);
   try {
     m._DolphinWeb_RegionLinkLayout(p);
-    const [version, linksOffset, count, epochOffset, msrOffset, msrSet, flagsOffset, flagsClear] = new Uint32Array(m.HEAPU8.buffer, p, 8);
-    return version === LINK_LAYOUT_VERSION ? { linksOffset, count, epochOffset, msrOffset, msrSet, flagsOffset, flagsClear } : null;
+    const [version, linksOffset, count, epochOffset] = new Uint32Array(m.HEAPU8.buffer, p, 4);
+    return version === LINK_LAYOUT_VERSION ? { linksOffset, count, epochOffset } : null;
   } finally {
     m._free(p);
   }

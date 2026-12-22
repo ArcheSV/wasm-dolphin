@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import test from "node:test";
+import test, { afterEach } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { imageFromDol } from "../src/aot-image.js";
@@ -49,8 +49,14 @@ function setup() {
   return plan;
 }
 
+// Bit 1 of the mask: code translated with the harness's counters of guest calls.
+const COUNT_CALLS = 1 << 1;
+let countCalls = false;
+afterEach(() => { countCalls = false; });
+
 // Every region of the plan, queued as P7 would (members with the plan's hashes).
 function queueAll(plan, maxFunctions = 100, chain = false, mask = undefined, fragmentEntries = false, link = null) {
+  if (countCalls) mask = (mask ?? PRODUCTION_DISABLE_MASK) | COUNT_CALLS;
   let entries = 0;
   for (const group of regionGroups(plan, maxFunctions)) {
     const fragments = group.flatMap(functionFragments(core, mask === undefined ? {} : { mask }));
@@ -79,8 +85,8 @@ function installed() {
 
 // The CPU loop, one dispatch at a time: a region where there is one, else
 // one interpreted instruction.
-function runCall(entry, { regions }) {
-  core.reset(seedGprs(entry), entry, STOP, 400000);
+function runCall(entry, { regions, gprs = seedGprs(entry) }) {
+  core.reset(gprs, entry, STOP, 400000);
   let ran = 0, interpreted = 0;
   for (let n = 0; n < 100000 && core.pc() !== STOP; n++) {
     if (regions && core.dispatchRegion()) { ran += 1; continue; }
@@ -291,6 +297,25 @@ test("with jitoffthread=1 a region installs once the worker marked its module re
     const got = runCall(PROGRAM.labels.main, { regions: true });
     assert.ok(got.ran >= 1);
     assert.deepEqual(got.state, reference.state);
+  });
+});
+
+test("regions waiting for their module: the held bytes go back to 0, and code written again with the same bytes loses none", { skip: offThreadSkip }, () => {
+  withOffThreadCompile((requests) => {
+    const plan = setup();
+    core.setRegionsEnabled(true);
+    const held = () => core.module._DolphinWeb_AotHeldRegionBytes() >>> 0;
+    const before = core.regionCount();
+    const entries = queueAll(plan, 1);
+    assert.ok(held() > 0);
+    core.serviceRegions();
+    core.invalidate(TEXT, 4 * PROGRAM.words.length);
+    for (let slice = 0; slice < 50 && core.regionCount() < before + entries; slice++) {
+      for (const r of requests()) Atomics.store(core.module.HEAPU8, r.readyPtr + r.readySlot, 1);
+      core.serviceRegions();
+    }
+    assert.equal(core.regionCount(), before + entries);
+    assert.equal(held(), 0);
   });
 });
 
@@ -544,10 +569,17 @@ test("no region fragment holds the RAM or L1 address outside its heap sites", { 
     fragments += 1;
     for (const site of fragment.relocs.filter((x) => x.kind === "heap")) {
       sites += 1;
-      // main's i32.const of the base, padded to 5 bytes
-      assert.equal(site.form, "const");
+      const held = Array.from(fragment.code.subarray(site.offset, site.offset + 5));
+      if (site.form === "offset") {
+        // the memarg of an access to RAM: the base plus the access's own offset
+        assert.equal(site.name, "ram_base");
+        const value = held.reduce((v, b, i) => (v | ((b & 0x7f) << (7 * i))) >>> 0, 0);
+        assert.ok(value - base[0] >= 0 && value - base[0] < 128, `${value - base[0]} past the base`);
+        assert.deepEqual(held, paddedUleb(value), "padded to 5 bytes");
+        continue;
+      }
       assert.equal(fragment.code[site.offset - 1], 0x41, "an i32.const");
-      assert.deepEqual(Array.from(fragment.code.subarray(site.offset, site.offset + 5)), paddedSleb(base[site.name === "ram_base" ? 0 : 1]), "it holds the base");
+      assert.deepEqual(held, paddedSleb(base[site.name === "ram_base" ? 0 : 1]), "it holds the base");
     }
     assert.deepEqual(strayAddresses(fragment, base), [], `program ${n}: an address outside the heap sites`);
   }
@@ -653,6 +685,7 @@ test("chaining stops when downcount runs out, at the interpreter's state", { ski
 
 const leavesSkip = chainSkip || (!core?.module._DolphinWeb_AotInlineLeavesForTest && "core without inline leaves (compiler version 48)");
 test("a call to a straight leaf runs in the caller's region, and a rewrite of the leaf drops it (48)", { skip: leavesSkip }, () => {
+  countCalls = true;
   const stats = () => Array.from(new Uint32Array(core.module.HEAPU8.buffer, core.module._DolphinWeb_RegionCallStats(-1), 6));
   for (const maxFunctions of [1, 100]) {
     const plan = setup();
@@ -2094,6 +2127,7 @@ function installCalls(maxFunctions, program = CALLS, text = CALL_TEXT) {
   return plan;
 }
 test("guest calls as wasm calls, in one module and across modules, past the depth cap and returning elsewhere: like the interpreter (0142)", { skip: callSkip }, () => {
+  countCalls = true;
   for (const maxFunctions of [100, 1]) {
     installCalls(maxFunctions);
     const reference = runCall(CALLS.labels.main, { regions: false });
@@ -2142,6 +2176,7 @@ test("guest calls as wasm calls, in one module and across modules, past the dept
 // 0142: the depth starts at 0 at every region run, whatever was left (here
 // set to the cap by hand): no call of the next run is made past the cap.
 test("a region run starts at call depth 0 (0142)", { skip: callSkip }, () => {
+  countCalls = true;
   installCalls(100);
   const stats = () => Array.from(new Uint32Array(core.module.HEAPU8.buffer, core.module._DolphinWeb_RegionCallStats(-1), 6));
   core.module._DolphinWeb_RegionCallStats(1);
@@ -2702,8 +2737,10 @@ test("inner entries: a run entered at each instruction is held whole from every 
   core.queueRegion(mod, entries.map(([pc]) => pc), [{ ranges, hash: null }]);
   core.serviceRegions();
   for (const entry of [run.labels.save29, run.labels.save30, run.labels.save31]) {
-    const reference = runCall(entry, { regions: false });
-    const got = runCall(entry, { regions: true });
+    const gprs = seedGprs(entry);
+    gprs[11] = gprs[1]; // the frame they save to
+    const reference = runCall(entry, { regions: false, gprs });
+    const got = runCall(entry, { regions: true, gprs });
     assert.deepEqual(got.state, reference.state, entry.toString(16));
     assert.deepEqual([got.ran, got.interpreted], [1, 0], `${entry.toString(16)}: one region run to the return`);
   }
@@ -2711,6 +2748,7 @@ test("inner entries: a run entered at each instruction is held whole from every 
 
 const computedCallSkip = callSkip || (core?.has("DolphinWeb_AotKeyParts") && keyVersion() < 39 && "core before computed calls (compiler version < 39)");
 test("a bctrl is a guest call: its callee returns to it, in one module, across modules and through links, like the interpreter", { skip: computedCallSkip }, () => {
+  countCalls = true;
   const program = elseProgram(30); // main calls G 30 times, G calls H through bctrl
   const stats = () => Array.from(new Uint32Array(core.module.HEAPU8.buffer, core.module._DolphinWeb_RegionCallStats(-1), 6));
   withMask(PRODUCTION_DISABLE_MASK | CHAIN_CACHE | FRAGMENTS, () => {

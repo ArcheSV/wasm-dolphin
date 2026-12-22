@@ -257,7 +257,7 @@ const diffState = (a, b) => {
 // the call returns to STOP, an exception is taken or downcount runs out; the
 // interpreter is then rerun to the downcount where the regions stopped.
 // Returns { trap } when the interpreter cannot run it on the test CPU,
-// { error } when a region refused its own entry, else { equal, got,
+// { error } when the run threw, else { equal, got,
 // reference, difference }.
 // strictCycles: compare downcount also when the run ended in an exception
 // (0183: the exception a mtmsr lets in is taken inside the region).
@@ -291,29 +291,18 @@ export function compareCall(core, regionAt, start, { strictCycles = false } = {}
       regionRuns += 1;
       regionCycles += before - core.downcount();
       if (code === 1) {
-        // 0111: with XER.SO set a fragment refuses to run (returns 1 before
-        // touching the state); the dispatcher then runs the block path. The
-        // program itself may set SO (mtxer runs outside regions).
-        if ((core.state()[33] >>> 31) === 1 && core.pc() === pc && core.downcount() === before) {
-          regionRuns -= 1;
+        // The region left at state.pc: a side exit at an op it does not take, or MSR.FP clear
+        // at a block with an FPU op (0157). The core runs a block there, an entry or not, up to
+        // a branch.
+        if (core.pc() === pc && core.downcount() === before) regionRuns -= 1; // nothing ran
+        for (let at = -1; core.pc() !== STOP && (at < 0 || core.pc() === at + 4);) {
+          at = core.pc();
+          const left = core.downcount();
           const raised = core.interpretOne();
-          interpCycles += before - core.downcount();
+          interpCycles += left - core.downcount();
           if (raised) return done("exception");
-          continue;
         }
-        // 0157: with MSR.FP clear a fragment leaves (1) at the start of a
-        // block holding an FPU op, the frame written back: the block path
-        // raises FP unavailable there. At its entry it ran nothing.
-        if ((core.state()[37] & 0x2000) === 0) {
-          if (core.pc() === pc && core.downcount() === before) {
-            regionRuns -= 1;
-            const raised = core.interpretOne();
-            interpCycles += before - core.downcount();
-            if (raised) return done("exception");
-          }
-          continue;
-        }
-        throw new Error(`region refused its own entry ${pc.toString(16)}`);
+        continue;
       }
       if (code === 3) return done("exception");
     }

@@ -25,7 +25,7 @@
       "commit": "01e0577914a75a2569c846778c2f93aa8e6feddd"
     }
   },
-  "patchSeriesSha256": "618199515ccb34511b0b88aeac14cde8a3fbc6c55158a0f2fe72013dad00d0bb",
+  "patchSeriesSha256": "cad5018ce94490e43204de674460486ca07344da2f081845fa5f5481d12d04c3",
   "patches": [
     {
       "order": 1,
@@ -1309,6 +1309,22 @@
     },
     {
       "order": 161,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0232-keep-queued-region-modules.patch",
+      "size": 3047,
+      "sha256": "8d4333b3e302dbbf3c515e81c4cb07722b7cab6644998b85c9a38aabe8505d3c"
+    },
+    {
+      "order": 162,
+      "cwd": ".",
+      "hashMode": "lf-normalized",
+      "path": "patches/dolphin-wasm/snapshot/0233-smaller-translated-code.patch",
+      "size": 137214,
+      "sha256": "32d8f36812ee78643d68a5dc13f57c3359b8d8de2cf24664a966eb1b189b356f"
+    },
+    {
+      "order": 163,
       "cwd": "Externals/SFML/SFML",
       "hashMode": "lf-normalized",
       "path": "patches/dolphin-wasm/submodules/0001-sfml-emscripten-config.patch",
@@ -1316,7 +1332,7 @@
       "sha256": "f82197a21fe982ad83f6ee7bbf5a03839b1cebd4d64da3eab11263842bf61d89"
     },
     {
-      "order": 162,
+      "order": 164,
       "cwd": "Externals/xxhash/xxHash",
       "hashMode": "lf-normalized",
       "path": "patches/dolphin-wasm/submodules/0002-xxhash-wasm-simd-scalar.patch",
